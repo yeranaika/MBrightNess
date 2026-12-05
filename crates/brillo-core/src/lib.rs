@@ -9,6 +9,8 @@
 
 pub mod backend;
 pub mod clock;
+/// Parser y validación de `config.toml` (T1).
+pub mod config;
 pub mod engine;
 pub mod ipc;
 pub mod log;
