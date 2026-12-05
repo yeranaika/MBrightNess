@@ -1,0 +1,13 @@
+[package]
+name = "brillo-ui"
+description = "Interfaz solo-Windows de BrilloTray: icono de bandeja, menú y panel."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+brillo-core = { workspace = true }
+
+[lints]
+workspace = true

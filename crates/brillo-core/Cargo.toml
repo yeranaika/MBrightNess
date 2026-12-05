@@ -1,0 +1,16 @@
+[package]
+name = "brillo-core"
+description = "Núcleo de BrilloTray en Rust puro: modelo, contratos, motor, reglas. Compila y se prueba en Linux."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

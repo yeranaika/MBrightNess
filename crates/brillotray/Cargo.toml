@@ -1,0 +1,19 @@
+[package]
+name = "brillotray"
+description = "Binario de BrilloTray: modo bandeja, CLI y cableado de hilos."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "brillotray"
+path = "src/main.rs"
+
+[dependencies]
+brillo-core = { workspace = true }
+brillo-win = { workspace = true }
+brillo-ui = { workspace = true }
+
+[lints]
+workspace = true

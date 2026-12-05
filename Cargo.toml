@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/brillo-core",
+    "crates/brillo-win",
+    "crates/brillo-ui",
+    "crates/brillotray",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+brillo-core = { path = "crates/brillo-core" }
+brillo-win = { path = "crates/brillo-win" }
+brillo-ui = { path = "crates/brillo-ui" }
+
+# RNF-09: ningún unwrap()/expect() fuera de pruebas (clippy.toml los permite en tests).
+# Todo ítem público debe tener doc comment (aceptación de T0).
+[workspace.lints.rust]
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

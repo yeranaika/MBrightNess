@@ -1,0 +1,3 @@
+# RNF-09: unwrap()/expect() prohibidos fuera de pruebas; dentro de #[test] se permiten.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
