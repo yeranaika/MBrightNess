@@ -15,6 +15,8 @@ pub mod clock;
 /// Parser y validación de `config.toml` (T1).
 pub mod config;
 pub mod engine;
+/// Fades de brillo con pasos limitados (T3).
+pub mod fade;
 pub mod ipc;
 pub mod log;
 pub mod mock;
