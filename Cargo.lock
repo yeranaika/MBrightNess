@@ -54,6 +54,7 @@ dependencies = [
  "brillo-win",
  "pico-args",
  "serde_json",
+ "windows",
 ]
 
 [[package]]
