@@ -14,6 +14,8 @@ path = "src/main.rs"
 brillo-core = { workspace = true }
 brillo-win = { workspace = true }
 brillo-ui = { workspace = true }
+pico-args = "0.5"
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

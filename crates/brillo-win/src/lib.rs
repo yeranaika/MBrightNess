@@ -8,3 +8,7 @@
 
 #[cfg(windows)]
 pub mod probe;
+
+/// Named pipe del IPC y su cliente (T6).
+#[cfg(windows)]
+pub mod pipe;
