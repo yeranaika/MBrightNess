@@ -1,0 +1,45 @@
+[general]
+latitud = -33.45            # Santiago, para amanecer/atardecer
+longitud = -70.67
+fade_ms = 800               # fade por defecto de reglas automáticas
+paso = 10                   # cuánto mueven los atajos
+manual_override = "hasta_siguiente_regla"   # o "minutos:60" o "nunca"
+
+[atajos]
+subir = "Ctrl+Alt+Up"
+bajar = "Ctrl+Alt+Down"
+
+[monitores]                 # alias = ID estable (sale de: brillotray list)
+principal  = "SAM-7123-DP1"
+secundario = "GSM-5B7F-HDMI1"
+
+[[regla]]
+nombre = "mañana"
+cuando = "07:30"
+dias   = "lun-vie"          # todos | lun-vie | sab-dom | lista: "lun,mie,vie"
+brillo = { todos = 80 }
+
+[[regla]]
+nombre = "atardecer"
+cuando = "atardecer+30"     # amanecer|atardecer con desfase en minutos
+brillo = { principal = 50, secundario = 40 }
+fade_ms = 600000            # 10 minutos de transición
+
+[[regla]]
+nombre = "noche"
+cuando = "22:30"
+brillo = { principal = 25, secundario = "-20" }
+
+[[regla]]
+nombre = "juego"
+cuando = "app:eldenring.exe"   # mientras esa app esté en primer plano
+brillo = { principal = 100 }
+
+[[regla]]
+nombre = "al-desbloquear"
+cuando = "desbloqueo"       # inicio | desbloqueo | reanudar | cambio_monitores
+ejecutar = 'C:\scripts\avisar.bat'
+
+[perfiles]
+cine  = { todos = 20 }
+trabajo = { principal = 70, secundario = 60 }
