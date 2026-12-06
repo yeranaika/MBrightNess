@@ -143,6 +143,7 @@ mod tray_mode {
     use brillo_win::run as run_program;
     use brillo_win::single::{notify_existing, SingleInstance};
     use brillo_win::watch::ConfigWatcher;
+    use brillotray::api::ApiServer;
     use brillotray::ui3d::{self, MenuAction, UiContext, UiHandle};
     use windows::Win32::System::Console::FreeConsole;
 
@@ -338,6 +339,9 @@ mod tray_mode {
             }
         };
 
+        // `Api` es Copy: se guarda antes de que `initial` pase al hilo motor.
+        let api_cfg = initial.api;
+
         // Hilo motor.
         let engine = thread::Builder::new().name("brillo-engine".into()).spawn({
             let env = Env::new(state.clone()).with_loader(loader);
@@ -398,6 +402,8 @@ mod tray_mode {
                 None
             }
         };
+        // API REST local (T16): entrega sus órdenes al motor como la pipe.
+        let api = ApiServer::start(&api_cfg, ev_tx.clone(), sink.clone());
         let watcher = config_path.as_deref().and_then(|path| {
             let tx = ev_tx.clone();
             match ConfigWatcher::start(path, move || {
@@ -481,6 +487,9 @@ mod tray_mode {
         }
         if let Some(pipe) = pipe {
             pipe.stop();
+        }
+        if let Some(api) = api {
+            api.stop();
         }
         if let Some(watcher) = watcher {
             watcher.stop();
