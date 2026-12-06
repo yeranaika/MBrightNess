@@ -28,6 +28,7 @@ pub mod layout;
 pub mod model;
 pub mod theme;
 pub mod throttle;
+pub mod window_state;
 
 #[cfg(windows)]
 mod panel;
@@ -417,6 +418,79 @@ mod tests {
         assert!(h.set_rule_enabled("noche", false).is_err());
         assert!(h.auto_config().is_enabled("noche"));
         let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn panel_y_ventana_comparten_el_mismo_handle_y_los_sliders() {
+        // T14: panel y ventana de ajustes usan el mismo UiHandle (Arc interno).
+        let dir = std::env::temp_dir().join(format!("brillotray-ui-t14-{}", std::process::id()));
+        let toml = dir.join("config.toml");
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(&toml, brillo_core::config::default_config());
+        let cfg =
+            brillo_core::config::parse(brillo_core::config::default_config()).unwrap_or_default();
+        let json = brillo_core::glue::disabled_path(&toml);
+
+        let handle = UiHandle::default();
+        let del_panel = handle.clone();
+        let de_la_ventana = handle.clone();
+        handle.set_auto(&cfg, Some(json));
+        // Apagar una regla desde la ventana se ve desde el panel.
+        assert!(de_la_ventana.set_rule_enabled("noche", false).is_ok());
+        assert!(!del_panel.auto_config().is_enabled("noche"));
+        assert!(!handle.auto_config().is_enabled("noche"));
+        // Perfiles: un solo origen para ambas.
+        del_panel.set_profiles(vec![Perfil {
+            nombre: "cine".into(),
+            acciones: Vec::new(),
+        }]);
+        assert_eq!(de_la_ventana.profile_names(), vec!["cine".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Los sliders: mover uno en el panel actualiza el modelo de la ventana.
+        let mut backend = MockBackend::two_monitors();
+        let mons = backend.list().unwrap_or_default();
+        let mut panel = PanelModel::from_monitors(&mons, false);
+        let mut ventana = PanelModel::from_monitors(&mons, false);
+        let afectadas = panel.set_percent(0, 12);
+        let reflejadas = ventana.sync_from(&panel);
+        assert_eq!(afectadas, reflejadas);
+        assert_eq!(ventana.rows[0].percent, 12);
+    }
+
+    #[test]
+    fn cerrar_la_ventana_no_emite_evento_de_salida() {
+        use self::window_state::{WinCmd, WinEvent, WinState};
+        // Lo único que envía la UI al motor para salir es Event::Quit, y solo
+        // sale del ítem "Salir": ninguna acción de la ventana lo produce.
+        let (tx, rx) = std::sync::mpsc::channel::<Event>();
+        let mut win = WinState::default();
+        for ev in [
+            WinEvent::Open,
+            WinEvent::Minimized,
+            WinEvent::Restored,
+            WinEvent::Close,
+            WinEvent::Open,
+            WinEvent::Close,
+        ] {
+            let cmd = win.apply(ev);
+            assert!(!cmd.destroys());
+            if cmd == WinCmd::Hide {
+                assert!(win.exists(), "oculta, no destruida");
+            }
+        }
+        for e in menu_entries(&[], false, false) {
+            if let self::model::MenuEntry::Item { action, .. } = e {
+                if action.quits_app() {
+                    let _ = tx.send(Event::Quit);
+                }
+            }
+        }
+        // Exactamente un evento de salida: el del ítem "Salir".
+        assert!(matches!(rx.try_recv(), Ok(Event::Quit)));
+        assert!(rx.try_recv().is_err());
+        // Salir sí destruye la ventana.
+        assert!(win.apply(WinEvent::Quit).destroys());
     }
 
     #[test]

@@ -73,6 +73,25 @@ impl PanelModel {
         affected
     }
 
+    /// Copia de `other` los porcentajes de las filas habilitadas y la casilla
+    /// "Mover juntos" (panel y ventana de ajustes comparten estado, T14).
+    /// Devuelve las filas cuyo porcentaje cambió. Si las filas no coinciden
+    /// (otro número de monitores) no toca nada.
+    pub fn sync_from(&mut self, other: &PanelModel) -> Vec<usize> {
+        self.link_all = other.link_all;
+        if self.rows.len() != other.rows.len() {
+            return Vec::new();
+        }
+        let mut changed = Vec::new();
+        for (i, (mine, theirs)) in self.rows.iter_mut().zip(&other.rows).enumerate() {
+            if mine.enabled && mine.percent != theirs.percent {
+                mine.percent = theirs.percent;
+                changed.push(i);
+            }
+        }
+        changed
+    }
+
     /// Convierte pares `(fila, porcentaje)` en acciones absolutas por ID
     /// (sin fade: es un cambio manual, RF-14).
     pub fn actions_for(&self, changes: &[(usize, u8)]) -> Vec<Action> {
@@ -148,6 +167,8 @@ pub enum MenuAction {
     Quit,
     /// Aplicar el perfil número `n` (posición en `[perfiles]`).
     Profile(usize),
+    /// Abrir la ventana de ajustes independiente (T14).
+    OpenSettings,
 }
 
 impl MenuAction {
@@ -166,8 +187,15 @@ impl MenuAction {
             MenuAction::OpenLogs => Self::CMD_BASE + 4,
             MenuAction::ToggleAutostart => Self::CMD_BASE + 5,
             MenuAction::Quit => Self::CMD_BASE + 6,
+            MenuAction::OpenSettings => Self::CMD_BASE + 7,
             MenuAction::Profile(n) => Self::PROFILE_BASE + n as u32,
         }
+    }
+
+    /// `true` solo para el ítem que termina la app: abrir o cerrar ajustes
+    /// nunca la termina (T14).
+    pub fn quits_app(self) -> bool {
+        self == MenuAction::Quit
     }
 
     /// Inverso de [`MenuAction::cmd`].
@@ -180,6 +208,7 @@ impl MenuAction {
             c if c == Self::CMD_BASE + 4 => MenuAction::OpenLogs,
             c if c == Self::CMD_BASE + 5 => MenuAction::ToggleAutostart,
             c if c == Self::CMD_BASE + 6 => MenuAction::Quit,
+            c if c == Self::CMD_BASE + 7 => MenuAction::OpenSettings,
             c if c >= Self::PROFILE_BASE => MenuAction::Profile((c - Self::PROFILE_BASE) as usize),
             _ => return None,
         })
@@ -211,7 +240,10 @@ pub fn menu_entries(profiles: &[String], paused: bool, autostart: bool) -> Vec<M
         label: label.to_string(),
         checked,
     };
-    let mut v = vec![item(MenuAction::OpenPanel, "Abrir panel", false)];
+    let mut v = vec![
+        item(MenuAction::OpenPanel, "Abrir panel", false),
+        item(MenuAction::OpenSettings, "Ajustes", false),
+    ];
     if !profiles.is_empty() {
         v.push(MenuEntry::Separator);
         for (i, name) in profiles.iter().enumerate() {
@@ -323,6 +355,56 @@ mod tests {
     }
 
     #[test]
+    fn sync_from_copia_porcentajes_y_mover_juntos() {
+        // Panel y ventana de ajustes: mover un slider en uno actualiza al otro.
+        let mut panel = PanelModel::from_monitors(&dos(), false);
+        let mut ventana = PanelModel::from_monitors(&dos(), false);
+        panel.set_percent(1, 10);
+        assert_eq!(ventana.sync_from(&panel), vec![1]);
+        assert_eq!(ventana, panel);
+        // Y al revés, con "Mover juntos".
+        ventana.link_all = true;
+        ventana.set_percent(0, 55);
+        assert_eq!(panel.sync_from(&ventana), vec![0, 1]);
+        assert!(panel.link_all);
+        assert!(panel.rows.iter().all(|r| r.percent == 55));
+        // Sin cambios no hay nada que repintar.
+        assert!(panel.sync_from(&ventana).is_empty());
+    }
+
+    #[test]
+    fn sync_from_respeta_filas_sin_ddc_y_distinto_numero_de_monitores() {
+        let mons = vec![mon(1, None, true, Some(50)), mon(2, None, false, None)];
+        let mut a = PanelModel::from_monitors(&mons, false);
+        let mut b = PanelModel::from_monitors(&mons, false);
+        b.rows[1].percent = 90;
+        b.rows[0].percent = 20;
+        assert_eq!(a.sync_from(&b), vec![0]);
+        assert_eq!(a.rows[1].percent, 0, "la fila sin DDC no se toca");
+        let uno = vec![mon(1, None, true, Some(80))];
+        let mut c = PanelModel::from_monitors(&uno, false);
+        assert!(c.sync_from(&a).is_empty());
+        assert_eq!(c.rows[0].percent, 80);
+    }
+
+    #[test]
+    fn solo_salir_termina_la_app() {
+        assert!(MenuAction::Quit.quits_app());
+        for a in [
+            MenuAction::OpenPanel,
+            MenuAction::OpenSettings,
+            MenuAction::TogglePause,
+            MenuAction::ApplyNow,
+            MenuAction::EditRules,
+            MenuAction::OpenLogs,
+            MenuAction::ToggleAutostart,
+            MenuAction::Profile(0),
+        ] {
+            assert!(!a.quits_app(), "{a:?}");
+        }
+    }
+
+    #[test]
     fn tooltip_muestra_brillo_actual() {
         assert_eq!(tooltip(&dos()), "BrilloTray — 1: 80 % · 2: 40 %");
         assert_eq!(tooltip(&[]), "BrilloTray — sin monitores");
@@ -352,6 +434,7 @@ mod tests {
             labels,
             [
                 "Abrir panel",
+                "Ajustes",
                 "Pausar automatización",
                 "Aplicar reglas ahora",
                 "Editar reglas",
@@ -393,6 +476,7 @@ mod tests {
             MenuAction::OpenLogs,
             MenuAction::ToggleAutostart,
             MenuAction::Quit,
+            MenuAction::OpenSettings,
             MenuAction::Profile(0),
             MenuAction::Profile(7),
         ];
