@@ -83,6 +83,11 @@ const BTN_H: i32 = 28;
 const BTN_GAP: i32 = 6;
 const DETAIL_H: i32 = 18;
 const RULE_GAP: i32 = 4;
+// Formulario "Nueva regla" (T15).
+const FORM_LABEL_W: i32 = 74;
+const FORM_EDIT_H: i32 = 24;
+/// Líneas de alto del mensaje de error/éxito.
+const FORM_MSG_LINES: i32 = 3;
 /// Botones de perfil por fila.
 pub const PROFILES_PER_ROW: usize = 3;
 
@@ -146,6 +151,33 @@ pub struct AutoRects {
     pub more: Option<Rect>,
 }
 
+/// Campos del formulario "Nueva regla" (T15), en orden de tabulación.
+pub const FORM_FIELDS: usize = 6;
+
+/// Etiqueta y cuadro de texto de un campo del formulario.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct FieldRects {
+    /// Texto fijo a la izquierda.
+    pub label: Rect,
+    /// Cuadro de edición.
+    pub edit: Rect,
+}
+
+/// Rectángulos del formulario "Nueva regla" (solo en la ventana de ajustes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormRects {
+    /// Línea separadora sobre el formulario (alto de 1 px físico).
+    pub separator: Rect,
+    /// Título "Nueva regla".
+    pub title: Rect,
+    /// Nombre, desde, hasta, brillo, brillo fuera, días.
+    pub fields: [FieldRects; FORM_FIELDS],
+    /// Botón "Crear".
+    pub create: Rect,
+    /// Mensaje de error o éxito (dos líneas).
+    pub message: Rect,
+}
+
 /// Disposición completa del panel a un DPI dado.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PanelLayout {
@@ -161,6 +193,8 @@ pub struct PanelLayout {
     pub auto: Option<AutoRects>,
     /// Botón "Ajustes" al pie (solo en el panel emergente, T14).
     pub settings: Option<Rect>,
+    /// Formulario "Nueva regla" (solo en la ventana de ajustes, T15).
+    pub form: Option<FormRects>,
 }
 
 /// Calcula la disposición para `row_count` monitores a `dpi`, sin la sección
@@ -184,6 +218,18 @@ pub fn panel_layout_full(
     dpi: u32,
     auto: Option<AutoSpec>,
     settings_button: bool,
+) -> PanelLayout {
+    panel_layout_form(row_count, dpi, auto, settings_button, false)
+}
+
+/// Como [`panel_layout_full`]; con `form` agrega al pie el formulario
+/// "Nueva regla" (la ventana de ajustes lo usa, el panel emergente no).
+pub fn panel_layout_form(
+    row_count: usize,
+    dpi: u32,
+    auto: Option<AutoSpec>,
+    settings_button: bool,
+    form: bool,
 ) -> PanelLayout {
     let s = |v: i32| scale(v, dpi);
     let slots = row_count.max(1);
@@ -215,6 +261,11 @@ pub fn panel_layout_full(
         bottom = r.bottom;
         r
     });
+    let form = form.then(|| {
+        let f = form_rects(dpi, bottom);
+        bottom = f.bottom;
+        f.rects
+    });
     PanelLayout {
         width,
         height: bottom + s(PAD),
@@ -222,6 +273,56 @@ pub fn panel_layout_full(
         check,
         auto,
         settings,
+        form,
+    }
+}
+
+struct FormBuilt {
+    rects: FormRects,
+    bottom: i32,
+}
+
+/// Coloca el formulario "Nueva regla" a partir de `top`.
+fn form_rects(dpi: u32, top: i32) -> FormBuilt {
+    let s = |v: i32| scale(v, dpi);
+    let inner_w = s(WIDTH - 2 * PAD);
+    let mut y = top + s(SECTION_GAP);
+    let separator = Rect::from_size(s(PAD), y, inner_w, 1);
+    y += 1 + s(CHECK_GAP);
+    let title = Rect::from_size(s(PAD), y, inner_w, s(LABEL_H));
+    y += s(LABEL_H) + s(CHECK_GAP);
+    let label_w = s(FORM_LABEL_W);
+    let gap = s(BTN_GAP);
+    let half = (inner_w - gap) / 2;
+    let mut fields = [FieldRects::default(); FORM_FIELDS];
+    // Un campo ocupando `w` píxeles desde `x`.
+    let field = |x: i32, y: i32, w: i32| FieldRects {
+        label: Rect::from_size(x, y + s(2), label_w, s(LABEL_H)),
+        edit: Rect::from_size(x + label_w, y, w - label_w, s(FORM_EDIT_H)),
+    };
+    let step = s(FORM_EDIT_H) + s(CHECK_GAP);
+    // Nombre; desde | hasta; brillo | fuera; días.
+    fields[0] = field(s(PAD), y, inner_w);
+    fields[1] = field(s(PAD), y + step, half);
+    fields[2] = field(s(PAD) + half + gap, y + step, inner_w - half - gap);
+    fields[3] = field(s(PAD), y + 2 * step, half);
+    fields[4] = field(s(PAD) + half + gap, y + 2 * step, inner_w - half - gap);
+    fields[5] = field(s(PAD), y + 3 * step, inner_w);
+    y += 4 * step;
+    y += s(CHECK_GAP);
+    let create = Rect::from_size(s(PAD), y, inner_w, s(BTN_H));
+    y += s(BTN_H) + s(CHECK_GAP);
+    let message = Rect::from_size(s(PAD), y, inner_w, FORM_MSG_LINES * s(LABEL_H));
+    y += FORM_MSG_LINES * s(LABEL_H);
+    FormBuilt {
+        rects: FormRects {
+            separator,
+            title,
+            fields,
+            create,
+            message,
+        },
+        bottom: y,
     }
 }
 
@@ -610,5 +711,39 @@ mod tests {
         let (x, y) = place_panel((320, 220), (100, 100), TaskbarEdge::Bottom, work, 96);
         assert_eq!(x, scale(EDGE_GAP, 96));
         assert!(y <= 100);
+    }
+
+    #[test]
+    fn el_formulario_va_al_pie_sin_solapes_a_100_125_150() {
+        for dpi in [96u32, 120, 144] {
+            let sin = panel_layout_form(2, dpi, spec(2, 3, 0), false, false);
+            let l = panel_layout_form(2, dpi, spec(2, 3, 0), false, true);
+            assert!(sin.form.is_none());
+            let Some(f) = &l.form else {
+                panic!("falta el formulario");
+            };
+            assert!(l.height > sin.height);
+            assert!(f.separator.top >= sin.height - scale(PAD, dpi), "{dpi} DPI");
+            let mut rects = vec![f.title, f.create, f.message];
+            for c in &f.fields {
+                rects.push(c.label);
+                rects.push(c.edit);
+            }
+            for r in &rects {
+                assert!(r.top >= f.separator.bottom);
+                assert!(r.left >= 0 && r.right <= l.width, "dentro del ancho");
+                assert!(r.bottom <= l.height - scale(PAD, dpi), "dentro del alto");
+                assert!(r.width() > 0 && r.height() > 0);
+            }
+            for (i, a1) in rects.iter().enumerate() {
+                for b in &rects[i + 1..] {
+                    let separados = a1.right <= b.left
+                        || b.right <= a1.left
+                        || a1.bottom <= b.top
+                        || b.bottom <= a1.top;
+                    assert!(separados, "{a1:?} pisa a {b:?} a {dpi} DPI");
+                }
+            }
+        }
     }
 }

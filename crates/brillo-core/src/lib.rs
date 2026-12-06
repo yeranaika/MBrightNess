@@ -14,6 +14,8 @@ pub mod backend;
 pub mod clock;
 /// Parser y validación de `config.toml` (T1).
 pub mod config;
+/// Agrega reglas por intervalo a `config.toml` sin reformatearlo (T15).
+pub mod config_write;
 pub mod engine;
 /// Fades de brillo con pasos limitados (T3).
 pub mod fade;

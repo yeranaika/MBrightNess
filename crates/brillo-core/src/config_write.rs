@@ -1,0 +1,411 @@
+//! Escritura de reglas nuevas en `config.toml` (T15).
+//!
+//! Lógica pura y testeable en Linux. Convierte el formulario "Nueva regla"
+//! (un intervalo de horario) en 1 o 2 bloques `[[regla]]`, los **agrega al
+//! final** del texto del usuario sin reformatear nada de lo anterior y valida
+//! el resultado con el parser de [`crate::config`].
+//!
+//! * [`agregar_regla`]: inserta un bloque ya escrito; si el resultado no
+//!   parsea devuelve el error con su línea y el texto original no se toca.
+//! * [`agregar_intervalo`]: formulario → bloques → [`agregar_regla`].
+//! * [`guardar_intervalo`]: lo anterior sobre un archivo, con respaldo
+//!   `config.toml.bak` y reversión si lo escrito no vuelve a parsear.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use chrono::NaiveTime;
+
+use crate::config::{parse, Config, ConfigError};
+
+/// Datos crudos del formulario "Nueva regla" (los textos tal como se escriben).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FormularioRegla<'a> {
+    /// Nombre de la regla (obligatorio, único).
+    pub nombre: &'a str,
+    /// Inicio del intervalo, `HH:MM`.
+    pub desde: &'a str,
+    /// Fin del intervalo, `HH:MM`.
+    pub hasta: &'a str,
+    /// Brillo dentro del intervalo, 0–100.
+    pub brillo: &'a str,
+    /// Brillo fuera del intervalo, 0–100; vacío = solo la regla de inicio.
+    pub fuera: &'a str,
+    /// `todos` | `lun-vie` | `sab-dom` | `lun,mie,vie`; vacío = `todos`.
+    pub dias: &'a str,
+}
+
+/// Une los errores del parser en un solo texto con sus números de línea.
+fn describir(errores: &[ConfigError]) -> String {
+    errores
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Parsea `HH:MM` (también `H:MM`) y devuelve la hora normalizada `HH:MM`.
+fn hora(texto: &str, campo: &str) -> Result<String, String> {
+    let t = texto.trim();
+    let mal =
+        || format!("'{campo}' debe ser una hora HH:MM entre 00:00 y 23:59 (se escribió '{t}')");
+    let (h, m) = t.split_once(':').ok_or_else(mal)?;
+    let digitos = |s: &str, max: usize| {
+        !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_digit())
+    };
+    if !digitos(h, 2) || !digitos(m, 2) || m.len() != 2 {
+        return Err(mal());
+    }
+    let (h, m): (u32, u32) = (h.parse().map_err(|_| mal())?, m.parse().map_err(|_| mal())?);
+    NaiveTime::from_hms_opt(h, m, 0).ok_or_else(mal)?;
+    Ok(format!("{h:02}:{m:02}"))
+}
+
+/// Parsea un brillo 0–100 (acepta un `%` final).
+fn porcentaje(texto: &str, campo: &str) -> Result<u8, String> {
+    let t = texto.trim().trim_end_matches('%').trim();
+    match t.parse::<u8>() {
+        Ok(v) if v <= 100 => Ok(v),
+        _ => Err(format!(
+            "'{campo}' debe ser un número entre 0 y 100 (se escribió '{}')",
+            texto.trim()
+        )),
+    }
+}
+
+/// Texto TOML entre comillas dobles, con escapes.
+fn cadena_toml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Un bloque `[[regla]]` de estado a la hora `cuando`.
+fn bloque(nombre: &str, cuando: &str, dias: &str, brillo: u8) -> String {
+    let mut b = format!(
+        "[[regla]]\nnombre = {}\ncuando = \"{cuando}\"\n",
+        cadena_toml(nombre)
+    );
+    if dias != "todos" {
+        let _ = writeln!(b, "dias = {}", cadena_toml(dias));
+    }
+    let _ = writeln!(b, "brillo = {{ todos = {brillo} }}");
+    b
+}
+
+/// Genera los bloques `[[regla]]` del formulario (1 o 2) como texto TOML.
+///
+/// Con brillo exterior son dos reglas: `nombre` en `desde` y
+/// `"nombre (fuera)"` en `hasta`. Valida nombre, horas y porcentajes; los días
+/// los valida el parser al agregar el bloque.
+pub fn generar_bloques(f: &FormularioRegla<'_>) -> Result<Vec<(String, String)>, String> {
+    let nombre = f.nombre.trim();
+    if nombre.is_empty() {
+        return Err("el nombre es obligatorio".to_owned());
+    }
+    if nombre.chars().any(char::is_control) {
+        return Err("el nombre no puede tener saltos de línea ni caracteres de control".to_owned());
+    }
+    let desde = hora(f.desde, "desde")?;
+    let hasta = hora(f.hasta, "hasta")?;
+    if desde == hasta {
+        return Err("'desde' y 'hasta' no pueden ser la misma hora".to_owned());
+    }
+    let dentro = porcentaje(f.brillo, "brillo")?;
+    let dias = match f.dias.trim() {
+        "" => "todos".to_owned(),
+        d => d.to_lowercase(),
+    };
+    if dias.chars().any(char::is_control) {
+        return Err("los días no pueden tener caracteres de control".to_owned());
+    }
+    let mut out = vec![(nombre.to_owned(), bloque(nombre, &desde, &dias, dentro))];
+    if !f.fuera.trim().is_empty() {
+        let fuera = porcentaje(f.fuera, "brillo fuera")?;
+        let n2 = format!("{nombre} (fuera)");
+        let b2 = bloque(&n2, &hasta, &dias, fuera);
+        out.push((n2, b2));
+    }
+    Ok(out)
+}
+
+/// Inserta `bloque` (uno o más `[[regla]]`) al final de `toml_actual` sin tocar
+/// el resto del texto y devuelve el texto nuevo.
+///
+/// Si el resultado no parsea con [`parse`], devuelve el error con su número de
+/// línea; `toml_actual` nunca se modifica (es solo lectura).
+pub fn agregar_regla(toml_actual: &str, bloque: &str) -> Result<String, String> {
+    let crlf = toml_actual.contains("\r\n");
+    let mut nuevo = String::with_capacity(toml_actual.len() + bloque.len() + 4);
+    nuevo.push_str(toml_actual);
+    let eol = if crlf { "\r\n" } else { "\n" };
+    if !nuevo.is_empty() {
+        if !nuevo.ends_with('\n') {
+            nuevo.push_str(eol);
+        }
+        nuevo.push_str(eol);
+    }
+    let bloque = bloque.trim_end_matches(['\r', '\n']);
+    if crlf {
+        nuevo.push_str(&bloque.replace("\r\n", "\n").replace('\n', "\r\n"));
+    } else {
+        nuevo.push_str(bloque);
+    }
+    nuevo.push_str(eol);
+    match parse(&nuevo) {
+        Ok(_) => Ok(nuevo),
+        Err(e) => Err(describir(&e)),
+    }
+}
+
+/// Formulario → texto nuevo de `config.toml`. Rechaza nombres que ya existen.
+pub fn agregar_intervalo(toml_actual: &str, f: &FormularioRegla<'_>) -> Result<String, String> {
+    let existentes = parse(toml_actual)
+        .map_err(|e| format!("config.toml actual no es válida: {}", describir(&e)))?;
+    let bloques = generar_bloques(f)?;
+    for (nombre, _) in &bloques {
+        if existentes.reglas.iter().any(|r| &r.name == nombre) {
+            return Err(format!("ya existe una regla llamada '{nombre}'"));
+        }
+    }
+    let texto: String = bloques
+        .iter()
+        .map(|(_, b)| b.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    agregar_regla(toml_actual, &texto)
+}
+
+/// Ruta del respaldo: `config.toml` → `config.toml.bak`.
+pub fn ruta_respaldo(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(".bak");
+    PathBuf::from(s)
+}
+
+/// Agrega el intervalo del formulario al archivo `path`.
+///
+/// Orden: leer → validar (si falla, el archivo no se toca) → guardar
+/// `config.toml.bak` → escribir → releer y parsear; si lo escrito no parsea,
+/// se restaura el respaldo. Devuelve la config ya validada.
+pub fn guardar_intervalo(path: &Path, f: &FormularioRegla<'_>) -> Result<Config, String> {
+    let original = std::fs::read_to_string(path)
+        .map_err(|e| format!("no se pudo leer {}: {e}", path.display()))?;
+    let nuevo = agregar_intervalo(&original, f)?;
+    let bak = ruta_respaldo(path);
+    std::fs::write(&bak, &original)
+        .map_err(|e| format!("no se pudo crear el respaldo {}: {e}", bak.display()))?;
+    let restaurar = |motivo: String| -> String {
+        match std::fs::write(path, &original) {
+            Ok(()) => format!("{motivo} (se restauró config.toml)"),
+            Err(e) => format!("{motivo}; además falló restaurar config.toml: {e}"),
+        }
+    };
+    if let Err(e) = std::fs::write(path, &nuevo) {
+        return Err(restaurar(format!(
+            "no se pudo escribir {}: {e}",
+            path.display()
+        )));
+    }
+    let leido = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => return Err(restaurar(format!("no se pudo releer config.toml: {e}"))),
+    };
+    match parse(&leido) {
+        Ok(cfg) => Ok(cfg),
+        Err(e) => Err(restaurar(describir(&e))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    const BASE: &str = "[general]\nfade_ms = 500\n\n# mis cosas\n[[regla]]\nnombre = \"dia\"\ncuando = \"08:00\"\nbrillo = { todos = 90 }\n";
+
+    fn form<'a>(nombre: &'a str, desde: &'a str, hasta: &'a str) -> FormularioRegla<'a> {
+        FormularioRegla {
+            nombre,
+            desde,
+            hasta,
+            brillo: "30",
+            fuera: "",
+            dias: "",
+        }
+    }
+
+    fn temp_dir() -> PathBuf {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let d = std::env::temp_dir().join(format!(
+            "brillo-cw-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn un_intervalo_sin_brillo_exterior_genera_dos_reglas_en_total() {
+        let nuevo = agregar_intervalo(BASE, &form("noche", "22:00", "06:00")).unwrap();
+        let cfg = parse(&nuevo).unwrap();
+        assert_eq!(cfg.reglas.len(), 2);
+        assert_eq!(cfg.reglas[1].name, "noche");
+        assert!(nuevo.starts_with(BASE), "el texto previo no cambia");
+    }
+
+    #[test]
+    fn dos_intervalos_con_brillo_exterior_dan_cuatro_reglas() {
+        let mut f1 = form("tarde", "18:00", "21:00");
+        f1.fuera = "70";
+        let t1 = agregar_intervalo("", &f1).unwrap();
+        let mut f2 = form("noche", "22:00", "23:30");
+        f2.fuera = "10";
+        f2.dias = "lun-vie";
+        let t2 = agregar_intervalo(&t1, &f2).unwrap();
+        let cfg = parse(&t2).unwrap();
+        assert_eq!(cfg.reglas.len(), 4);
+        let nombres: Vec<_> = cfg.reglas.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            nombres,
+            ["tarde", "tarde (fuera)", "noche", "noche (fuera)"]
+        );
+        assert!(t2.starts_with(&t1));
+    }
+
+    #[test]
+    fn sobre_la_config_de_ejemplo_suma_las_reglas_al_final() {
+        let base = crate::config::default_config();
+        let antes = parse(base).unwrap().reglas.len();
+        let mut f = form("cine", "20:00", "23:00");
+        f.fuera = "60";
+        f.dias = "sab-dom";
+        let nuevo = agregar_intervalo(base, &f).unwrap();
+        assert_eq!(parse(&nuevo).unwrap().reglas.len(), antes + 2);
+        assert!(nuevo.starts_with(base));
+    }
+
+    #[test]
+    fn nombre_duplicado_es_error_y_no_modifica_el_texto() {
+        let copia = BASE.to_owned();
+        let e = agregar_intervalo(&copia, &form("dia", "22:00", "06:00")).unwrap_err();
+        assert!(e.contains("ya existe"), "{e}");
+        assert_eq!(copia, BASE);
+        // También el nombre derivado "(fuera)".
+        let mut f = form("x", "10:00", "11:00");
+        f.fuera = "50";
+        let t = agregar_intervalo(BASE, &f).unwrap();
+        let e = agregar_intervalo(&t, &f).unwrap_err();
+        assert!(e.contains("ya existe"), "{e}");
+    }
+
+    #[test]
+    fn horas_y_porcentajes_invalidos_son_error() {
+        for (d, h) in [
+            ("25:00", "06:00"),
+            ("22:60", "06:00"),
+            ("22", "06:00"),
+            ("22:00", "ab:cd"),
+            ("22:00", ""),
+            ("22:00", "22:00"),
+            ("22:5", "06:00"),
+            ("-1:00", "06:00"),
+        ] {
+            let r = agregar_intervalo(BASE, &form("n", d, h));
+            assert!(r.is_err(), "{d}-{h} debía fallar");
+        }
+        let mut f = form("n", "22:00", "06:00");
+        f.brillo = "101";
+        assert!(agregar_intervalo(BASE, &f).is_err());
+        f.brillo = "abc";
+        assert!(agregar_intervalo(BASE, &f).is_err());
+        f.brillo = "50";
+        f.fuera = "-3";
+        assert!(agregar_intervalo(BASE, &f).is_err());
+        assert!(agregar_intervalo(BASE, &form("  ", "22:00", "06:00")).is_err());
+    }
+
+    #[test]
+    fn dias_invalidos_devuelven_error_con_numero_de_linea() {
+        let mut f = form("n", "22:00", "06:00");
+        f.dias = "funes";
+        let e = agregar_intervalo(BASE, &f).unwrap_err();
+        assert!(e.contains("línea"), "{e}");
+    }
+
+    #[test]
+    fn nombre_con_comillas_se_escapa_y_parsea() {
+        let nuevo =
+            agregar_intervalo(BASE, &form("la \"buena\" \\ noche", "22:00", "06:00")).unwrap();
+        let cfg = parse(&nuevo).unwrap();
+        assert_eq!(cfg.reglas[1].name, "la \"buena\" \\ noche");
+    }
+
+    #[test]
+    fn respeta_fin_de_linea_crlf_y_falta_de_salto_final() {
+        let crlf = BASE.replace('\n', "\r\n");
+        let nuevo = agregar_intervalo(&crlf, &form("n", "22:00", "06:00")).unwrap();
+        assert!(!nuevo.replace("\r\n", "").contains('\n'), "solo CRLF");
+        let sin_salto = BASE.trim_end();
+        let nuevo = agregar_intervalo(sin_salto, &form("n", "22:00", "06:00")).unwrap();
+        assert_eq!(parse(&nuevo).unwrap().reglas.len(), 2);
+    }
+
+    #[test]
+    fn agregar_regla_con_bloque_roto_da_error_y_no_toca_el_original() {
+        let e = agregar_regla(BASE, "[[regla]]\nnombre = \"x\"\ncuando = \"99:99\"\n").unwrap_err();
+        assert!(e.contains("línea"), "{e}");
+    }
+
+    #[test]
+    fn guardar_escribe_respaldo_y_devuelve_la_config() {
+        let dir = temp_dir();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, BASE).unwrap();
+        let cfg = guardar_intervalo(&path, &form("noche", "22:00", "06:00")).unwrap();
+        assert_eq!(cfg.reglas.len(), 2);
+        assert_eq!(std::fs::read_to_string(ruta_respaldo(&path)).unwrap(), BASE);
+        assert!(std::fs::read_to_string(&path).unwrap().starts_with(BASE));
+    }
+
+    #[test]
+    fn guardar_con_error_deja_el_archivo_intacto() {
+        let dir = temp_dir();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, BASE).unwrap();
+        for f in [
+            form("dia", "22:00", "06:00"),
+            form("n", "25:00", "06:00"),
+            form("", "22:00", "06:00"),
+        ] {
+            assert!(guardar_intervalo(&path, &f).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), BASE);
+        }
+        assert!(
+            !ruta_respaldo(&path).exists(),
+            "sin escribir no hay respaldo"
+        );
+    }
+
+    #[test]
+    fn guardar_sin_archivo_es_error() {
+        let dir = temp_dir();
+        let e = guardar_intervalo(&dir.join("no-existe.toml"), &form("n", "22:00", "06:00"));
+        assert!(e.is_err());
+    }
+
+    #[test]
+    fn config_actual_invalida_no_se_toca() {
+        let roto = "[general\nfade_ms = 1\n";
+        assert!(agregar_intervalo(roto, &form("n", "22:00", "06:00")).is_err());
+    }
+}
