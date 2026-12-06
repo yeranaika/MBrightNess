@@ -105,6 +105,24 @@ impl Default for Atajos {
     }
 }
 
+/// Sección `[api]` (T16): API REST local en `127.0.0.1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Api {
+    /// `true` si la app debe levantar el servidor HTTP local.
+    pub habilitada: bool,
+    /// Puerto TCP preferido (1024..=65530); si está ocupado se prueban los siguientes.
+    pub puerto: u16,
+}
+
+impl Default for Api {
+    fn default() -> Self {
+        Api {
+            habilitada: true,
+            puerto: 8765,
+        }
+    }
+}
+
 /// Un perfil con nombre (`[perfiles]`, RF-23): conjunto de acciones inmediatas.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Perfil {
@@ -121,6 +139,8 @@ pub struct Config {
     pub general: General,
     /// Sección `[atajos]`.
     pub atajos: Atajos,
+    /// Sección `[api]`.
+    pub api: Api,
     /// Sección `[monitores]`: alias → ID estable, en orden alfabético de alias.
     pub monitores: BTreeMap<String, MonitorId>,
     /// Reglas en el orden en que aparecen en el archivo.
@@ -312,6 +332,11 @@ impl Ctx<'_> {
                         config.atajos = self.atajos(t);
                     }
                 }
+                "api" => {
+                    if let Some(t) = self.tabla(valor, "[api]") {
+                        config.api = self.api(t);
+                    }
+                }
                 "monitores" => monitores = Some(valor),
                 "perfiles" => perfiles = Some(valor),
                 "regla" => reglas = Some(valor),
@@ -431,6 +456,31 @@ impl Ctx<'_> {
             ),
         );
         None
+    }
+
+    fn api(&mut self, t: &Tabla<'_>) -> Api {
+        let mut a = Api::default();
+        for (clave, offset, v) in entradas(t) {
+            match clave {
+                "habilitada" => match v.get_ref() {
+                    DeValue::Boolean(b) => a.habilitada = *b,
+                    otro => self.error(
+                        v.span().start,
+                        format!("'habilitada' debe ser true o false, no {}", tipo(otro)),
+                    ),
+                },
+                "puerto" => {
+                    if let Some(n) = self.entero(v, "puerto") {
+                        match u16::try_from(n) {
+                            Ok(p @ 1024..=65530) => a.puerto = p,
+                            _ => self.error(v.span().start, "puerto fuera de 1024..65530"),
+                        }
+                    }
+                }
+                otra => self.error(offset, format!("clave desconocida '{otra}' en [api]")),
+            }
+        }
+        a
     }
 
     fn atajos(&mut self, t: &Tabla<'_>) -> Atajos {
@@ -935,6 +985,35 @@ mod tests {
         format!(
             "[monitores]\np = \"SAM-1-DP1\"\n[[regla]]\nnombre = \"r\"\ncuando = \"inicio\"\nbrillo = {{ {brillo} }}\n"
         )
+    }
+
+    #[test]
+    fn api_por_defecto_y_valores() {
+        assert_eq!(ok("").api, Api::default());
+        assert!(Api::default().habilitada);
+        assert_eq!(Api::default().puerto, 8765);
+        let c = ok("[api]\nhabilitada = false\npuerto = 9000\n");
+        assert_eq!(
+            c.api,
+            Api {
+                habilitada: false,
+                puerto: 9000
+            }
+        );
+        assert!(ok("[api]\npuerto = 9001\n").api.habilitada);
+    }
+
+    #[test]
+    fn api_invalida() {
+        for bad in [
+            "[api]\npuerto = 80\n",
+            "[api]\npuerto = 70000\n",
+            "[api]\npuerto = \"x\"\n",
+            "[api]\nhabilitada = 1\n",
+            "[api]\nhost = \"0.0.0.0\"\n",
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?} debe fallar");
+        }
     }
 
     fn pos(e: &[ConfigError]) -> Vec<(usize, usize)> {
