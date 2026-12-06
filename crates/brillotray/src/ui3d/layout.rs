@@ -88,6 +88,12 @@ const FORM_LABEL_W: i32 = 74;
 const FORM_EDIT_H: i32 = 24;
 /// Líneas de alto del mensaje de error/éxito.
 const FORM_MSG_LINES: i32 = 3;
+// Reloj digital (T17) y botón "Eliminar".
+const CLOCK_COL_W: i32 = 52;
+const CLOCK_COLON_W: i32 = 14;
+const CLOCK_ARROW_H: i32 = 22;
+const CLOCK_DIGIT_H: i32 = 40;
+const DELETE_W: i32 = 76;
 /// Botones de perfil por fila.
 pub const PROFILES_PER_ROW: usize = 3;
 
@@ -151,9 +157,6 @@ pub struct AutoRects {
     pub more: Option<Rect>,
 }
 
-/// Campos del formulario "Nueva regla" (T15), en orden de tabulación.
-pub const FORM_FIELDS: usize = 6;
-
 /// Etiqueta y cuadro de texto de un campo del formulario.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct FieldRects {
@@ -163,6 +166,27 @@ pub struct FieldRects {
     pub edit: Rect,
 }
 
+/// Reloj digital HH:MM (T17): dígitos grandes con ↑/↓ por hora y por minuto.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct ClockRects {
+    /// Rótulo ("Desde" / "Hasta").
+    pub label: Rect,
+    /// Botón ↑ de la hora.
+    pub hour_up: Rect,
+    /// Dígitos de la hora (también el cuadro que aparece con doble clic).
+    pub hour: Rect,
+    /// Botón ↓ de la hora.
+    pub hour_down: Rect,
+    /// Los dos puntos entre hora y minuto.
+    pub colon: Rect,
+    /// Botón ↑ del minuto.
+    pub minute_up: Rect,
+    /// Dígitos del minuto (también el cuadro que aparece con doble clic).
+    pub minute: Rect,
+    /// Botón ↓ del minuto.
+    pub minute_down: Rect,
+}
+
 /// Rectángulos del formulario "Nueva regla" (solo en la ventana de ajustes).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FormRects {
@@ -170,12 +194,52 @@ pub struct FormRects {
     pub separator: Rect,
     /// Título "Nueva regla".
     pub title: Rect,
-    /// Nombre, desde, hasta, brillo, brillo fuera, días.
-    pub fields: [FieldRects; FORM_FIELDS],
+    /// Nombre de la regla.
+    pub nombre: FieldRects,
+    /// Reloj "desde".
+    pub desde: ClockRects,
+    /// Reloj "hasta".
+    pub hasta: ClockRects,
+    /// Brillo dentro del intervalo.
+    pub brillo: FieldRects,
+    /// Brillo fuera del intervalo.
+    pub fuera: FieldRects,
+    /// Días.
+    pub dias: FieldRects,
     /// Botón "Crear".
     pub create: Rect,
-    /// Mensaje de error o éxito (dos líneas).
+    /// Mensaje de error o éxito.
     pub message: Rect,
+}
+
+/// Casilla de una regla, su detalle y su botón "Eliminar" (ventana de ajustes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettingsRuleRects {
+    /// Casilla con el nombre (activa/desactiva la regla).
+    pub check: Rect,
+    /// Botón "Eliminar", a la derecha de la casilla.
+    pub delete: Rect,
+    /// Línea de detalle bajo la casilla.
+    pub detail: Rect,
+}
+
+/// Disposición de la ventana de ajustes (T17): solo automatizaciones.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsLayout {
+    /// Ancho del área cliente.
+    pub width: i32,
+    /// Alto del área cliente.
+    pub height: i32,
+    /// Título "Automatizaciones".
+    pub title: Rect,
+    /// Aviso "No hay automatizaciones" (solo sin reglas).
+    pub empty: Option<Rect>,
+    /// Una entrada por regla listada.
+    pub rules: Vec<SettingsRuleRects>,
+    /// Línea "+N reglas más" cuando la lista se recorta.
+    pub more: Option<Rect>,
+    /// Formulario "Nueva regla".
+    pub form: FormRects,
 }
 
 /// Disposición completa del panel a un DPI dado.
@@ -193,8 +257,6 @@ pub struct PanelLayout {
     pub auto: Option<AutoRects>,
     /// Botón "Ajustes" al pie (solo en el panel emergente, T14).
     pub settings: Option<Rect>,
-    /// Formulario "Nueva regla" (solo en la ventana de ajustes, T15).
-    pub form: Option<FormRects>,
 }
 
 /// Calcula la disposición para `row_count` monitores a `dpi`, sin la sección
@@ -218,18 +280,6 @@ pub fn panel_layout_full(
     dpi: u32,
     auto: Option<AutoSpec>,
     settings_button: bool,
-) -> PanelLayout {
-    panel_layout_form(row_count, dpi, auto, settings_button, false)
-}
-
-/// Como [`panel_layout_full`]; con `form` agrega al pie el formulario
-/// "Nueva regla" (la ventana de ajustes lo usa, el panel emergente no).
-pub fn panel_layout_form(
-    row_count: usize,
-    dpi: u32,
-    auto: Option<AutoSpec>,
-    settings_button: bool,
-    form: bool,
 ) -> PanelLayout {
     let s = |v: i32| scale(v, dpi);
     let slots = row_count.max(1);
@@ -261,11 +311,6 @@ pub fn panel_layout_form(
         bottom = r.bottom;
         r
     });
-    let form = form.then(|| {
-        let f = form_rects(dpi, bottom);
-        bottom = f.bottom;
-        f.rects
-    });
     PanelLayout {
         width,
         height: bottom + s(PAD),
@@ -273,17 +318,92 @@ pub fn panel_layout_form(
         check,
         auto,
         settings,
+    }
+}
+
+/// Disposición de la ventana de ajustes (T17): lista de automatizaciones con
+/// su botón "Eliminar" y, debajo, el formulario "Nueva regla" con relojes.
+/// No lleva monitores, sliders ni controles del motor.
+pub fn settings_layout(dpi: u32, rules: usize, rules_hidden: usize) -> SettingsLayout {
+    let s = |v: i32| scale(v, dpi);
+    let inner_w = s(WIDTH - 2 * PAD);
+    let line = |y: i32, h: i32| Rect::from_size(s(PAD), y, inner_w, h);
+    let mut y = s(PAD);
+    let title = line(y, s(LABEL_H));
+    y += s(LABEL_H) + s(CHECK_GAP);
+    let mut empty = None;
+    let mut list = Vec::with_capacity(rules);
+    let mut more = None;
+    if rules == 0 {
+        empty = Some(line(y, s(LABEL_H)));
+        y += s(LABEL_H);
+    } else {
+        let del_w = s(DELETE_W);
+        let indent = s(20);
+        for _ in 0..rules {
+            let check = Rect::from_size(s(PAD), y, inner_w - del_w - s(BTN_GAP), s(CHECK_H));
+            let delete = Rect::from_size(s(PAD) + inner_w - del_w, y, del_w, s(CHECK_H));
+            let detail = Rect::from_size(
+                s(PAD) + indent,
+                y + s(CHECK_H),
+                inner_w - indent,
+                s(DETAIL_H),
+            );
+            list.push(SettingsRuleRects {
+                check,
+                delete,
+                detail,
+            });
+            y += s(CHECK_H) + s(DETAIL_H) + s(RULE_GAP);
+        }
+        if rules_hidden > 0 {
+            more = Some(line(y, s(LABEL_H)));
+            y += s(LABEL_H);
+        } else {
+            y -= s(RULE_GAP);
+        }
+    }
+    let (form, bottom) = form_rects(dpi, y);
+    SettingsLayout {
+        width: s(WIDTH),
+        height: bottom + s(PAD),
+        title,
+        empty,
+        rules: list,
+        more,
         form,
     }
 }
 
-struct FormBuilt {
-    rects: FormRects,
-    bottom: i32,
+/// Un reloj digital de ancho `w` con su esquina superior izquierda en `(x, y)`.
+/// Devuelve los rectángulos y el borde inferior.
+fn clock_rects(dpi: u32, x: i32, y: i32, w: i32) -> (ClockRects, i32) {
+    let s = |v: i32| scale(v, dpi);
+    let col_w = s(CLOCK_COL_W);
+    let colon_w = s(CLOCK_COLON_W);
+    let total = 2 * col_w + colon_w;
+    let x0 = x + ((w - total) / 2).max(0);
+    let label = Rect::from_size(x, y, w, s(LABEL_H));
+    let up_y = y + s(LABEL_H);
+    let digit_y = up_y + s(CLOCK_ARROW_H) + s(CHECK_GAP);
+    let down_y = digit_y + s(CLOCK_DIGIT_H) + s(CHECK_GAP);
+    let min_x = x0 + col_w + colon_w;
+    let rects = ClockRects {
+        label,
+        hour_up: Rect::from_size(x0, up_y, col_w, s(CLOCK_ARROW_H)),
+        hour: Rect::from_size(x0, digit_y, col_w, s(CLOCK_DIGIT_H)),
+        hour_down: Rect::from_size(x0, down_y, col_w, s(CLOCK_ARROW_H)),
+        colon: Rect::from_size(x0 + col_w, digit_y, colon_w, s(CLOCK_DIGIT_H)),
+        minute_up: Rect::from_size(min_x, up_y, col_w, s(CLOCK_ARROW_H)),
+        minute: Rect::from_size(min_x, digit_y, col_w, s(CLOCK_DIGIT_H)),
+        minute_down: Rect::from_size(min_x, down_y, col_w, s(CLOCK_ARROW_H)),
+    };
+    (rects, down_y + s(CLOCK_ARROW_H))
 }
 
-/// Coloca el formulario "Nueva regla" a partir de `top`.
-fn form_rects(dpi: u32, top: i32) -> FormBuilt {
+/// Coloca el formulario "Nueva regla" a partir de `top`; devuelve los
+/// rectángulos y el borde inferior.
+fn form_rects(dpi: u32, top: i32) -> (FormRects, i32) {
     let s = |v: i32| scale(v, dpi);
     let inner_w = s(WIDTH - 2 * PAD);
     let mut y = top + s(SECTION_GAP);
@@ -294,36 +414,42 @@ fn form_rects(dpi: u32, top: i32) -> FormBuilt {
     let label_w = s(FORM_LABEL_W);
     let gap = s(BTN_GAP);
     let half = (inner_w - gap) / 2;
-    let mut fields = [FieldRects::default(); FORM_FIELDS];
     // Un campo ocupando `w` píxeles desde `x`.
     let field = |x: i32, y: i32, w: i32| FieldRects {
         label: Rect::from_size(x, y + s(2), label_w, s(LABEL_H)),
         edit: Rect::from_size(x + label_w, y, w - label_w, s(FORM_EDIT_H)),
     };
     let step = s(FORM_EDIT_H) + s(CHECK_GAP);
-    // Nombre; desde | hasta; brillo | fuera; días.
-    fields[0] = field(s(PAD), y, inner_w);
-    fields[1] = field(s(PAD), y + step, half);
-    fields[2] = field(s(PAD) + half + gap, y + step, inner_w - half - gap);
-    fields[3] = field(s(PAD), y + 2 * step, half);
-    fields[4] = field(s(PAD) + half + gap, y + 2 * step, inner_w - half - gap);
-    fields[5] = field(s(PAD), y + 3 * step, inner_w);
-    y += 4 * step;
-    y += s(CHECK_GAP);
+    let nombre = field(s(PAD), y, inner_w);
+    y += step;
+    // Desde | hasta: dos relojes lado a lado.
+    let (desde, clock_bottom) = clock_rects(dpi, s(PAD), y, half);
+    let (hasta, _) = clock_rects(dpi, s(PAD) + half + gap, y, inner_w - half - gap);
+    y = clock_bottom + s(CHECK_GAP);
+    let brillo = field(s(PAD), y, half);
+    let fuera = field(s(PAD) + half + gap, y, inner_w - half - gap);
+    y += step;
+    let dias = field(s(PAD), y, inner_w);
+    y += step + s(CHECK_GAP);
     let create = Rect::from_size(s(PAD), y, inner_w, s(BTN_H));
     y += s(BTN_H) + s(CHECK_GAP);
     let message = Rect::from_size(s(PAD), y, inner_w, FORM_MSG_LINES * s(LABEL_H));
     y += FORM_MSG_LINES * s(LABEL_H);
-    FormBuilt {
-        rects: FormRects {
+    (
+        FormRects {
             separator,
             title,
-            fields,
+            nombre,
+            desde,
+            hasta,
+            brillo,
+            fuera,
+            dias,
             create,
             message,
         },
-        bottom: y,
-    }
+        y,
+    )
 }
 
 struct AutoBuilt {
@@ -469,6 +595,87 @@ pub fn place_panel(
         TaskbarEdge::Top => (x_centered, work.top + gap),
         TaskbarEdge::Left => (work.left + gap, y_centered),
         TaskbarEdge::Right => (work.right - w - gap, y_centered),
+    }
+}
+
+/// IDs de los controles hijos (T17). Viven aquí, sin Windows, para poder
+/// comprobar en cualquier sistema que la ventana de Ajustes no reutiliza los
+/// del panel emergente (monitores, pausa, perfiles).
+pub mod ids {
+    /// Casilla "Mover juntos" (solo panel emergente).
+    pub const CHECK: usize = 100;
+    /// Botón Pausar/Reanudar (solo panel emergente).
+    pub const PAUSE: usize = 101;
+    /// Botón "Aplicar ahora" (solo panel emergente).
+    pub const APPLY: usize = 102;
+    /// Botón "Ajustes" (solo panel emergente).
+    pub const SETTINGS: usize = 103;
+    /// Un slider por monitor: `SLIDER_BASE + i` (solo panel emergente).
+    pub const SLIDER_BASE: usize = 200;
+    /// Un botón por perfil: `PROFILE_BASE + i` (solo panel emergente).
+    pub const PROFILE_BASE: usize = 300;
+    /// Casilla de cada regla: `RULE_BASE + i`.
+    pub const RULE_BASE: usize = 400;
+    /// Botón "Eliminar" de cada regla: `DELETE_BASE + i`.
+    pub const DELETE_BASE: usize = 420;
+    /// Cuadro "Nombre" del formulario.
+    pub const FORM_NOMBRE: usize = 500;
+    /// Cuadro "Brillo %" del formulario.
+    pub const FORM_BRILLO: usize = 501;
+    /// Cuadro "Fuera %" del formulario.
+    pub const FORM_FUERA: usize = 502;
+    /// Cuadro "Días" del formulario.
+    pub const FORM_DIAS: usize = 503;
+    /// Botón "Crear" del formulario.
+    pub const FORM_CREATE: usize = 510;
+    /// Primer control del reloj "desde"; el de "hasta" va `CLOCK_STRIDE` después.
+    pub const CLOCK_BASE: usize = 520;
+    /// Separación entre los IDs de un reloj y el siguiente.
+    pub const CLOCK_STRIDE: usize = 20;
+    /// Cantidad de relojes (desde, hasta).
+    pub const CLOCKS: usize = 2;
+    /// Parte del reloj: flecha ↑ de la hora.
+    pub const CLK_HOUR_UP: usize = 0;
+    /// Parte del reloj: flecha ↓ de la hora.
+    pub const CLK_HOUR_DOWN: usize = 1;
+    /// Parte del reloj: flecha ↑ del minuto.
+    pub const CLK_MIN_UP: usize = 2;
+    /// Parte del reloj: flecha ↓ del minuto.
+    pub const CLK_MIN_DOWN: usize = 3;
+    /// Parte del reloj: dígitos de la hora (doble clic para escribir).
+    pub const CLK_HOUR: usize = 4;
+    /// Parte del reloj: dígitos del minuto (doble clic para escribir).
+    pub const CLK_MIN: usize = 5;
+    /// Parte del reloj: cuadro de texto de la hora.
+    pub const CLK_HOUR_EDIT: usize = 6;
+    /// Parte del reloj: cuadro de texto del minuto.
+    pub const CLK_MIN_EDIT: usize = 7;
+    /// Cuántas partes tiene un reloj.
+    pub const CLK_PARTS: usize = 8;
+
+    /// ID de la `part` del reloj `which` (0 = desde, 1 = hasta).
+    pub const fn clock_id(which: usize, part: usize) -> usize {
+        CLOCK_BASE + which * CLOCK_STRIDE + part
+    }
+
+    /// Inversa de [`clock_id`]: `(reloj, parte)` si `id` es de un reloj.
+    pub fn clock_part(id: usize) -> Option<(usize, usize)> {
+        let rel = id.checked_sub(CLOCK_BASE)?;
+        let (which, part) = (rel / CLOCK_STRIDE, rel % CLOCK_STRIDE);
+        (which < CLOCKS && part < CLK_PARTS).then_some((which, part))
+    }
+
+    /// Todos los IDs de la ventana de Ajustes con `rules` reglas listadas:
+    /// solo automatizaciones (casillas, eliminar, formulario y relojes).
+    pub fn settings_ids(rules: usize) -> Vec<usize> {
+        let mut v: Vec<usize> = (0..rules)
+            .flat_map(|i| [RULE_BASE + i, DELETE_BASE + i])
+            .collect();
+        v.extend([FORM_NOMBRE, FORM_BRILLO, FORM_FUERA, FORM_DIAS, FORM_CREATE]);
+        for which in 0..CLOCKS {
+            v.extend((0..CLK_PARTS).map(|p| clock_id(which, p)));
+        }
+        v
     }
 }
 
@@ -713,37 +920,145 @@ mod tests {
         assert!(y <= 100);
     }
 
+    fn clock_rects_list(c: &ClockRects) -> Vec<Rect> {
+        vec![
+            c.label,
+            c.hour_up,
+            c.hour,
+            c.hour_down,
+            c.colon,
+            c.minute_up,
+            c.minute,
+            c.minute_down,
+        ]
+    }
+
+    fn todos_settings(l: &SettingsLayout) -> Vec<Rect> {
+        let mut v = vec![l.title];
+        v.extend(l.empty);
+        for r in &l.rules {
+            v.extend([r.check, r.delete, r.detail]);
+        }
+        v.extend(l.more);
+        let f = &l.form;
+        v.extend([f.title, f.create, f.message]);
+        for c in [&f.nombre, &f.brillo, &f.fuera, &f.dias] {
+            v.extend([c.label, c.edit]);
+        }
+        v.extend(clock_rects_list(&f.desde));
+        v.extend(clock_rects_list(&f.hasta));
+        v
+    }
+
     #[test]
-    fn el_formulario_va_al_pie_sin_solapes_a_100_125_150() {
-        for dpi in [96u32, 120, 144] {
-            let sin = panel_layout_form(2, dpi, spec(2, 3, 0), false, false);
-            let l = panel_layout_form(2, dpi, spec(2, 3, 0), false, true);
-            assert!(sin.form.is_none());
-            let Some(f) = &l.form else {
-                panic!("falta el formulario");
-            };
-            assert!(l.height > sin.height);
-            assert!(f.separator.top >= sin.height - scale(PAD, dpi), "{dpi} DPI");
-            let mut rects = vec![f.title, f.create, f.message];
-            for c in &f.fields {
-                rects.push(c.label);
-                rects.push(c.edit);
-            }
-            for r in &rects {
-                assert!(r.top >= f.separator.bottom);
-                assert!(r.left >= 0 && r.right <= l.width, "dentro del ancho");
-                assert!(r.bottom <= l.height - scale(PAD, dpi), "dentro del alto");
-                assert!(r.width() > 0 && r.height() > 0);
-            }
-            for (i, a1) in rects.iter().enumerate() {
-                for b in &rects[i + 1..] {
-                    let separados = a1.right <= b.left
-                        || b.right <= a1.left
-                        || a1.bottom <= b.top
-                        || b.bottom <= a1.top;
-                    assert!(separados, "{a1:?} pisa a {b:?} a {dpi} DPI");
+    fn ajustes_sin_solapes_dentro_del_ancho_y_con_margen_a_100_125_150() {
+        for dpi in [96u32, 120, 144, 192] {
+            for (reglas, ocultas) in [(0, 0), (1, 0), (3, 0), (8, 4)] {
+                let l = settings_layout(dpi, reglas, ocultas);
+                assert_eq!(l.width, scale(WIDTH, dpi));
+                assert_eq!(l.rules.len(), reglas);
+                assert_eq!(l.empty.is_some(), reglas == 0);
+                assert_eq!(l.more.is_some(), ocultas > 0);
+                let rects = todos_settings(&l);
+                for r in &rects {
+                    assert!(r.left >= 0 && r.right <= l.width, "ancho {r:?} {dpi}");
+                    assert!(r.top >= 0 && r.bottom <= l.height - scale(PAD, dpi));
+                    assert!(r.width() > 0 && r.height() > 0, "{r:?}");
                 }
+                for (i, a1) in rects.iter().enumerate() {
+                    for b in &rects[i + 1..] {
+                        let separados = a1.right <= b.left
+                            || b.right <= a1.left
+                            || a1.bottom <= b.top
+                            || b.bottom <= a1.top;
+                        assert!(separados, "{a1:?} pisa a {b:?} a {dpi} DPI");
+                    }
+                }
+                let f = &l.form;
+                assert!(f.separator.top >= l.title.bottom);
+                for r in &rects[1..] {
+                    assert!(r.top >= l.title.bottom);
+                }
+                assert_eq!(
+                    l.height - rects.iter().map(|r| r.bottom).max().unwrap_or(0),
+                    scale(PAD, dpi)
+                );
             }
         }
+    }
+
+    #[test]
+    fn ajustes_es_mas_compacta_que_el_panel_con_el_formulario_viejo() {
+        // Sin sliders ni estado del motor: crece solo con las reglas.
+        let cero = settings_layout(96, 0, 0).height;
+        let tres = settings_layout(96, 3, 0).height;
+        assert!(tres > cero);
+        assert_eq!(
+            settings_layout(96, 4, 0).height - tres,
+            CHECK_H + DETAIL_H + RULE_GAP
+        );
+    }
+
+    #[test]
+    fn el_boton_eliminar_esta_a_la_derecha_de_cada_casilla() {
+        for dpi in [96u32, 144] {
+            let l = settings_layout(dpi, 2, 0);
+            for r in &l.rules {
+                assert!(r.check.right <= r.delete.left);
+                assert_eq!(r.check.top, r.delete.top);
+                assert_eq!(r.delete.width(), scale(DELETE_W, dpi));
+                assert_eq!(
+                    r.delete.right,
+                    scale(PAD, dpi) + scale(WIDTH - 2 * PAD, dpi)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn los_relojes_tienen_horas_a_la_izquierda_y_minutos_a_la_derecha() {
+        let l = settings_layout(96, 1, 0);
+        for c in [&l.form.desde, &l.form.hasta] {
+            assert!(c.hour.right <= c.colon.left && c.colon.right <= c.minute.left);
+            assert!(c.hour_up.bottom <= c.hour.top && c.hour.bottom <= c.hour_down.top);
+            assert_eq!(c.hour_up.left, c.hour.left);
+            assert_eq!(c.minute_down.left, c.minute.left);
+        }
+        assert!(l.form.desde.minute.right <= l.form.hasta.hour.left);
+    }
+
+    #[test]
+    fn los_ids_de_ajustes_no_incluyen_monitores_ni_controles_del_panel() {
+        let ids = ids::settings_ids(8);
+        let mut unicos = ids.clone();
+        unicos.sort_unstable();
+        unicos.dedup();
+        assert_eq!(unicos.len(), ids.len(), "IDs repetidos");
+        for id in &ids {
+            assert!(
+                !(ids::SLIDER_BASE..ids::PROFILE_BASE + 100).contains(id),
+                "{id}"
+            );
+            assert!(![ids::CHECK, ids::PAUSE, ids::APPLY, ids::SETTINGS].contains(id));
+        }
+        // Ni sliders de monitores, ni pausa, ni perfiles.
+        assert!(ids.iter().all(|i| *i >= ids::RULE_BASE));
+        assert_eq!(ids::settings_ids(0).len(), 5 + ids::CLOCKS * ids::CLK_PARTS);
+    }
+
+    #[test]
+    fn los_ids_de_reloj_van_y_vuelven() {
+        for which in 0..ids::CLOCKS {
+            for part in 0..ids::CLK_PARTS {
+                assert_eq!(
+                    ids::clock_part(ids::clock_id(which, part)),
+                    Some((which, part))
+                );
+            }
+        }
+        assert_eq!(ids::clock_part(ids::FORM_CREATE), None);
+        assert_eq!(ids::clock_part(ids::CLOCK_BASE - 1), None);
+        assert_eq!(ids::clock_part(ids::clock_id(0, ids::CLK_PARTS)), None);
+        assert_eq!(ids::clock_part(ids::clock_id(ids::CLOCKS, 0)), None);
     }
 }

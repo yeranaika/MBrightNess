@@ -96,6 +96,20 @@ impl WinState {
     }
 }
 
+/// Intervalo mínimo entre repintados del refresco periódico (T17): como
+/// mucho 1 vez por segundo.
+pub const REPAINT_INTERVAL_MS: u32 = 1000;
+
+/// Intervalo del timer de refresco de una ventana, o `None` si no debe correr.
+///
+/// Solo la ventana que muestra datos que cambian solos (estado del motor,
+/// cuenta regresiva) necesita timer, y únicamente mientras está visible.
+/// Oculta, minimizada, sin esos datos (la ventana de Ajustes solo lista
+/// reglas) o en reposo, no hay timer: cero repintados y CPU ~0 %.
+pub fn repaint_interval(shows_live_status: bool, visible: bool) -> Option<u32> {
+    (shows_live_status && visible).then_some(REPAINT_INTERVAL_MS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,5 +193,27 @@ mod tests {
                 assert_ne!(w, WinState::Destroyed);
             }
         }
+    }
+
+    #[test]
+    fn el_timer_de_refresco_solo_corre_visible_y_con_datos_vivos() {
+        assert_eq!(repaint_interval(true, true), Some(REPAINT_INTERVAL_MS));
+        // Como mucho 1 repintado por segundo.
+        const { assert!(REPAINT_INTERVAL_MS >= 1000) };
+        // Oculta o minimizada: sin timer.
+        assert_eq!(repaint_interval(true, false), None);
+        // Ajustes (solo lista reglas): nunca lleva timer.
+        assert_eq!(repaint_interval(false, true), None);
+        assert_eq!(repaint_interval(false, false), None);
+    }
+
+    #[test]
+    fn ocultar_la_ventana_de_ajustes_libera_el_timer() {
+        let mut w = WinState::default();
+        w.apply(WinEvent::Open);
+        assert!(repaint_interval(false, w.is_shown()).is_none());
+        w.apply(WinEvent::Close);
+        assert!(!w.is_shown());
+        assert!(repaint_interval(true, w.is_shown()).is_none());
     }
 }

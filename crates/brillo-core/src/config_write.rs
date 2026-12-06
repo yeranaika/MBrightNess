@@ -191,25 +191,77 @@ pub fn ruta_respaldo(path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Agrega el intervalo del formulario al archivo `path`.
+/// Quita de `toml_actual` el bloque `[[regla]]` llamado `nombre` y devuelve el
+/// texto nuevo.
 ///
-/// Orden: leer → validar (si falla, el archivo no se toca) → guardar
-/// `config.toml.bak` → escribir → releer y parsear; si lo escrito no parsea,
-/// se restaura el respaldo. Devuelve la config ya validada.
-pub fn guardar_intervalo(path: &Path, f: &FormularioRegla<'_>) -> Result<Config, String> {
-    let original = std::fs::read_to_string(path)
-        .map_err(|e| format!("no se pudo leer {}: {e}", path.display()))?;
-    let nuevo = agregar_intervalo(&original, f)?;
+/// El bloque va desde su línea `[[regla]]` hasta la última línea de contenido
+/// antes del siguiente encabezado `[...]` (o EOF); los comentarios y líneas en
+/// blanco que lo separan del siguiente bloque se conservan. El resto del texto
+/// no se reformatea. Si `nombre` no existe, o el resultado no parsea, devuelve
+/// error; `toml_actual` nunca se modifica.
+pub fn eliminar_regla(toml_actual: &str, nombre: &str) -> Result<String, String> {
+    let actual = parse(toml_actual)
+        .map_err(|e| format!("config.toml actual no es válida: {}", describir(&e)))?;
+    let lineas: Vec<&str> = toml_actual.split_inclusive('\n').collect();
+    let es_encabezado = |l: &str| l.trim_start().starts_with('[');
+    let es_regla = |l: &str| l.trim_start().starts_with("[[regla]]");
+    if lineas.iter().filter(|l| es_regla(l)).count() != actual.reglas.len() {
+        return Err("no se pudo ubicar cada bloque [[regla]] en config.toml".to_owned());
+    }
+    // El k-ésimo `[[regla]]` del texto es `actual.reglas[k]`.
+    let mut k = 0;
+    let mut i = 0;
+    while i < lineas.len() {
+        if !es_regla(lineas[i]) {
+            i += 1;
+            continue;
+        }
+        // Fin del bloque: siguiente encabezado o EOF.
+        let mut fin = i + 1;
+        while fin < lineas.len() && !es_encabezado(lineas[fin]) {
+            fin += 1;
+        }
+        // Los comentarios/blancos finales pertenecen a lo que sigue.
+        let mut ultimo = fin;
+        while ultimo > i + 1 {
+            let t = lineas[ultimo - 1].trim();
+            if t.is_empty() || t.starts_with('#') {
+                ultimo -= 1;
+            } else {
+                break;
+            }
+        }
+        if actual.reglas.get(k).is_some_and(|r| r.name == nombre) {
+            let mut nuevo = String::with_capacity(toml_actual.len());
+            for l in lineas[..i].iter().chain(lineas[ultimo..].iter()) {
+                nuevo.push_str(l);
+            }
+            return match parse(&nuevo) {
+                Ok(_) => Ok(nuevo),
+                Err(e) => Err(describir(&e)),
+            };
+        }
+        k += 1;
+        i = fin;
+    }
+    Err(format!("no existe una regla llamada '{nombre}'"))
+}
+
+/// Escribe `nuevo` en `path` con respaldo del `original` en `config.toml.bak`.
+///
+/// Si lo escrito no vuelve a parsear, restaura el original. Devuelve la config
+/// ya validada.
+fn escribir_con_respaldo(path: &Path, original: &str, nuevo: &str) -> Result<Config, String> {
     let bak = ruta_respaldo(path);
-    std::fs::write(&bak, &original)
+    std::fs::write(&bak, original)
         .map_err(|e| format!("no se pudo crear el respaldo {}: {e}", bak.display()))?;
     let restaurar = |motivo: String| -> String {
-        match std::fs::write(path, &original) {
+        match std::fs::write(path, original) {
             Ok(()) => format!("{motivo} (se restauró config.toml)"),
             Err(e) => format!("{motivo}; además falló restaurar config.toml: {e}"),
         }
     };
-    if let Err(e) = std::fs::write(path, &nuevo) {
+    if let Err(e) = std::fs::write(path, nuevo) {
         return Err(restaurar(format!(
             "no se pudo escribir {}: {e}",
             path.display()
@@ -223,6 +275,27 @@ pub fn guardar_intervalo(path: &Path, f: &FormularioRegla<'_>) -> Result<Config,
         Ok(cfg) => Ok(cfg),
         Err(e) => Err(restaurar(describir(&e))),
     }
+}
+
+/// Agrega el intervalo del formulario al archivo `path`.
+///
+/// Orden: leer → validar (si falla, el archivo no se toca) → guardar
+/// `config.toml.bak` → escribir → releer y parsear; si lo escrito no parsea,
+/// se restaura el respaldo. Devuelve la config ya validada.
+pub fn guardar_intervalo(path: &Path, f: &FormularioRegla<'_>) -> Result<Config, String> {
+    let original = std::fs::read_to_string(path)
+        .map_err(|e| format!("no se pudo leer {}: {e}", path.display()))?;
+    let nuevo = agregar_intervalo(&original, f)?;
+    escribir_con_respaldo(path, &original, &nuevo)
+}
+
+/// Elimina la regla `nombre` del archivo `path` (misma mecánica que
+/// [`guardar_intervalo`]: respaldo `.bak`, validación y reversión).
+pub fn borrar_regla(path: &Path, nombre: &str) -> Result<Config, String> {
+    let original = std::fs::read_to_string(path)
+        .map_err(|e| format!("no se pudo leer {}: {e}", path.display()))?;
+    let nuevo = eliminar_regla(&original, nombre)?;
+    escribir_con_respaldo(path, &original, &nuevo)
 }
 
 #[cfg(test)]
@@ -407,5 +480,102 @@ mod tests {
     fn config_actual_invalida_no_se_toca() {
         let roto = "[general\nfade_ms = 1\n";
         assert!(agregar_intervalo(roto, &form("n", "22:00", "06:00")).is_err());
+    }
+
+    const TRES: &str = "[general]\nfade_ms = 500\n\n[[regla]]\nnombre = \"a\"\ncuando = \"08:00\"\nbrillo = { todos = 90 }\n\n# la b\n[[regla]]\nnombre = \"b\"\ncuando = \"12:00\"\nbrillo = { todos = 50 }\n\n[[regla]]\nnombre = \"c\"\ncuando = \"22:00\"\nbrillo = { todos = 10 }\n";
+
+    fn nombres(t: &str) -> Vec<String> {
+        parse(t)
+            .unwrap()
+            .reglas
+            .into_iter()
+            .map(|r| r.name)
+            .collect()
+    }
+
+    #[test]
+    fn eliminar_quita_solo_la_regla_indicada() {
+        let nuevo = eliminar_regla(TRES, "b").unwrap();
+        assert_eq!(nombres(&nuevo), ["a", "c"]);
+        assert!(nuevo.starts_with("[general]\nfade_ms = 500\n"));
+        assert!(nuevo.contains("# la b\n"), "el comentario se conserva");
+        assert!(!nuevo.contains("12:00"));
+    }
+
+    #[test]
+    fn eliminar_respeta_las_demas_reglas_sin_reformatear() {
+        let nuevo = eliminar_regla(TRES, "a").unwrap();
+        assert_eq!(nombres(&nuevo), ["b", "c"]);
+        assert!(nuevo.contains("nombre = \"c\"\ncuando = \"22:00\"\nbrillo = { todos = 10 }\n"));
+    }
+
+    #[test]
+    fn eliminar_el_bloque_al_final_del_archivo() {
+        let nuevo = eliminar_regla(TRES, "c").unwrap();
+        assert_eq!(nombres(&nuevo), ["a", "b"]);
+        assert!(!nuevo.contains("22:00"));
+        let nuevo = eliminar_regla(TRES.trim_end(), "c").unwrap();
+        assert_eq!(nombres(&nuevo), ["a", "b"]);
+    }
+
+    #[test]
+    fn eliminar_funciona_con_crlf() {
+        let crlf = TRES.replace('\n', "\r\n");
+        let nuevo = eliminar_regla(&crlf, "b").unwrap();
+        assert_eq!(nombres(&nuevo), ["a", "c"]);
+    }
+
+    #[test]
+    fn eliminar_la_unica_regla_deja_config_valida() {
+        let nuevo = eliminar_regla(BASE, "dia").unwrap();
+        assert!(parse(&nuevo).unwrap().reglas.is_empty());
+    }
+
+    #[test]
+    fn eliminar_nombre_inexistente_es_error() {
+        let e = eliminar_regla(TRES, "zzz").unwrap_err();
+        assert!(e.contains("no existe"), "{e}");
+    }
+
+    #[test]
+    fn eliminar_con_config_invalida_es_error() {
+        assert!(eliminar_regla("[general\nfade_ms = 1\n", "a").is_err());
+    }
+
+    #[test]
+    fn eliminar_en_la_config_de_ejemplo_cualquier_regla() {
+        let base = crate::config::default_config();
+        let antes = nombres(base);
+        assert!(!antes.is_empty());
+        for n in &antes {
+            let nuevo = eliminar_regla(base, n).unwrap();
+            assert_eq!(nombres(&nuevo).len(), antes.len() - 1, "{n}");
+        }
+    }
+
+    #[test]
+    fn borrar_regla_escribe_respaldo_y_devuelve_config() {
+        let dir = temp_dir();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, TRES).unwrap();
+        let cfg = borrar_regla(&path, "b").unwrap();
+        assert_eq!(cfg.reglas.len(), 2);
+        assert_eq!(std::fs::read_to_string(ruta_respaldo(&path)).unwrap(), TRES);
+        let texto = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(nombres(&texto), ["a", "c"]);
+    }
+
+    #[test]
+    fn borrar_regla_con_error_deja_el_archivo_intacto() {
+        let dir = temp_dir();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, TRES).unwrap();
+        assert!(borrar_regla(&path, "nada").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), TRES);
+        assert!(!ruta_respaldo(&path).exists());
+        let roto = "[general\nfade_ms = 1\n";
+        std::fs::write(&path, roto).unwrap();
+        assert!(borrar_regla(&path, "a").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), roto);
     }
 }
