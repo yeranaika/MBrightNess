@@ -77,6 +77,14 @@ const CHECK_H: i32 = 24;
 const PERCENT_W: i32 = 84;
 /// Margen entre el panel y el borde de la zona de trabajo.
 const EDGE_GAP: i32 = 8;
+// Sección "Automatización" (T13).
+const SECTION_GAP: i32 = 12;
+const BTN_H: i32 = 28;
+const BTN_GAP: i32 = 6;
+const DETAIL_H: i32 = 18;
+const RULE_GAP: i32 = 4;
+/// Botones de perfil por fila.
+pub const PROFILES_PER_ROW: usize = 3;
 
 /// Rectángulos (relativos al panel) de una fila.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +95,55 @@ pub struct RowRects {
     pub percent: Rect,
     /// Trackbar.
     pub slider: Rect,
+}
+
+/// Cuánto contenido lleva la sección "Automatización".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct AutoSpec {
+    /// Botones de perfil (0 = la fila no aparece).
+    pub profiles: usize,
+    /// Reglas listadas (0 = no hay lista).
+    pub rules: usize,
+    /// Reglas que no caben en la lista (agrega una línea "+N más").
+    pub rules_hidden: usize,
+}
+
+/// Casilla de una regla y su segunda línea (disparador y brillo).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuleRects {
+    /// Casilla con el nombre de la regla.
+    pub check: Rect,
+    /// Línea de detalle, indentada bajo la casilla.
+    pub detail: Rect,
+}
+
+/// Rectángulos de la sección "Automatización" (relativos al panel).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutoRects {
+    /// Línea separadora sobre la sección (alto de 1 px físico).
+    pub separator: Rect,
+    /// Título "Automatización".
+    pub title: Rect,
+    /// Estado (`Activa` / `En pausa` / `Override manual`).
+    pub status: Rect,
+    /// Regla vigente (dos líneas de alto).
+    pub current: Rect,
+    /// Próxima activación con cuenta regresiva.
+    pub next: Rect,
+    /// Botón `Pausar` / `Reanudar`.
+    pub pause: Rect,
+    /// Botón `Aplicar ahora`.
+    pub apply: Rect,
+    /// Título "Perfiles" (solo si hay perfiles).
+    pub profiles_caption: Option<Rect>,
+    /// Un botón por perfil.
+    pub profiles: Vec<Rect>,
+    /// Título "Reglas" (solo si hay reglas).
+    pub rules_caption: Option<Rect>,
+    /// Una entrada por regla listada.
+    pub rules: Vec<RuleRects>,
+    /// Línea "+N reglas más" cuando la lista se recorta.
+    pub more: Option<Rect>,
 }
 
 /// Disposición completa del panel a un DPI dado.
@@ -100,12 +157,21 @@ pub struct PanelLayout {
     pub rows: Vec<RowRects>,
     /// Casilla "Mover juntos".
     pub check: Rect,
+    /// Sección "Automatización" (`None` si no se pidió).
+    pub auto: Option<AutoRects>,
 }
 
-/// Calcula la disposición para `row_count` monitores a `dpi`.
+/// Calcula la disposición para `row_count` monitores a `dpi`, sin la sección
+/// de automatización.
 ///
 /// Con 0 monitores se reserva una fila para el aviso "sin monitores".
 pub fn panel_layout(row_count: usize, dpi: u32) -> PanelLayout {
+    panel_layout_with(row_count, dpi, None)
+}
+
+/// Como [`panel_layout`], con la sección "Automatización" debajo de los
+/// controles de brillo cuando `auto` es `Some`.
+pub fn panel_layout_with(row_count: usize, dpi: u32, auto: Option<AutoSpec>) -> PanelLayout {
     let s = |v: i32| scale(v, dpi);
     let slots = row_count.max(1);
     let width = s(WIDTH);
@@ -125,12 +191,116 @@ pub fn panel_layout(row_count: usize, dpi: u32) -> PanelLayout {
     }
     y += s(CHECK_GAP);
     let check = Rect::from_size(s(PAD), y, inner_w, s(CHECK_H));
-    let height = y + s(CHECK_H) + s(PAD);
+    let mut bottom = y + s(CHECK_H);
+    let auto = auto.map(|spec| {
+        let rects = auto_rects(spec, dpi, bottom);
+        bottom = rects.bottom;
+        rects.rects
+    });
     PanelLayout {
         width,
-        height,
+        height: bottom + s(PAD),
         rows,
         check,
+        auto,
+    }
+}
+
+struct AutoBuilt {
+    rects: AutoRects,
+    bottom: i32,
+}
+
+/// Coloca la sección "Automatización" a partir de `top` (borde inferior de
+/// "Mover juntos").
+fn auto_rects(spec: AutoSpec, dpi: u32, top: i32) -> AutoBuilt {
+    let s = |v: i32| scale(v, dpi);
+    let inner_w = s(WIDTH - 2 * PAD);
+    let line = |y: i32, h: i32| Rect::from_size(s(PAD), y, inner_w, h);
+    let mut y = top + s(SECTION_GAP);
+    let separator = Rect::from_size(s(PAD), y, inner_w, 1);
+    y += 1 + s(CHECK_GAP);
+    let title = line(y, s(LABEL_H));
+    y += s(LABEL_H);
+    let status = line(y, s(LABEL_H));
+    y += s(LABEL_H);
+    let current = line(y, 2 * s(LABEL_H));
+    y += 2 * s(LABEL_H);
+    let next = line(y, s(LABEL_H));
+    y += s(LABEL_H) + s(CHECK_GAP);
+    let half = (inner_w - s(BTN_GAP)) / 2;
+    let pause = Rect::from_size(s(PAD), y, half, s(BTN_H));
+    let apply = Rect::from_size(
+        s(PAD) + half + s(BTN_GAP),
+        y,
+        inner_w - half - s(BTN_GAP),
+        s(BTN_H),
+    );
+    y += s(BTN_H);
+
+    let mut profiles_caption = None;
+    let mut profiles = Vec::with_capacity(spec.profiles);
+    if spec.profiles > 0 {
+        y += s(SECTION_GAP);
+        profiles_caption = Some(line(y, s(LABEL_H)));
+        y += s(LABEL_H);
+        let per = PROFILES_PER_ROW as i32;
+        let bw = (inner_w - (per - 1) * s(BTN_GAP)) / per;
+        for i in 0..spec.profiles {
+            let (row, col) = ((i / PROFILES_PER_ROW) as i32, (i % PROFILES_PER_ROW) as i32);
+            profiles.push(Rect::from_size(
+                s(PAD) + col * (bw + s(BTN_GAP)),
+                y + row * (s(BTN_H) + s(BTN_GAP)),
+                bw,
+                s(BTN_H),
+            ));
+        }
+        let rows = spec.profiles.div_ceil(PROFILES_PER_ROW) as i32;
+        y += rows * s(BTN_H) + (rows - 1) * s(BTN_GAP);
+    }
+
+    let mut rules_caption = None;
+    let mut rules = Vec::with_capacity(spec.rules);
+    let mut more = None;
+    if spec.rules > 0 {
+        y += s(SECTION_GAP);
+        rules_caption = Some(line(y, s(LABEL_H)));
+        y += s(LABEL_H);
+        for _ in 0..spec.rules {
+            let check = line(y, s(CHECK_H));
+            let indent = s(20);
+            let detail = Rect::from_size(
+                s(PAD) + indent,
+                y + s(CHECK_H),
+                inner_w - indent,
+                s(DETAIL_H),
+            );
+            rules.push(RuleRects { check, detail });
+            y += s(CHECK_H) + s(DETAIL_H) + s(RULE_GAP);
+        }
+        if spec.rules_hidden > 0 {
+            more = Some(line(y, s(LABEL_H)));
+            y += s(LABEL_H);
+        } else {
+            y -= s(RULE_GAP);
+        }
+    }
+    AutoBuilt {
+        rects: AutoRects {
+            separator,
+            title,
+            status,
+            current,
+            next,
+            pause,
+            apply,
+            profiles_caption,
+            profiles,
+            rules_caption,
+            rules,
+            more,
+        },
+        bottom: y,
     }
 }
 
@@ -223,6 +393,133 @@ mod tests {
         assert!(dos > uno);
         assert_eq!(panel_layout(0, 96), panel_layout(1, 96));
         assert_eq!(dos - uno, LABEL_H + SLIDER_H + ROW_GAP);
+    }
+
+    fn spec(profiles: usize, rules: usize, rules_hidden: usize) -> Option<AutoSpec> {
+        Some(AutoSpec {
+            profiles,
+            rules,
+            rules_hidden,
+        })
+    }
+
+    fn todos(a: &AutoRects) -> Vec<Rect> {
+        let mut v = vec![a.title, a.status, a.current, a.next, a.pause, a.apply];
+        v.extend(a.profiles_caption);
+        v.extend(a.profiles.iter().copied());
+        v.extend(a.rules_caption);
+        for r in &a.rules {
+            v.push(r.check);
+            v.push(r.detail);
+        }
+        v.extend(a.more);
+        v
+    }
+
+    #[test]
+    fn sin_seccion_de_automatizacion_el_layout_no_cambia() {
+        assert_eq!(panel_layout(2, 96), panel_layout_with(2, 96, None));
+        assert!(panel_layout(2, 96).auto.is_none());
+    }
+
+    #[test]
+    fn la_seccion_va_debajo_de_mover_juntos_sin_solapes_a_100_125_150() {
+        for dpi in [96u32, 120, 144] {
+            let base = panel_layout(2, dpi);
+            let l = panel_layout_with(2, dpi, spec(4, 3, 2));
+            let Some(a) = &l.auto else {
+                panic!("falta la sección");
+            };
+            assert!(l.height > base.height);
+            assert!(a.separator.top >= l.check.bottom, "a {dpi} DPI");
+            let mut rects = todos(a);
+            rects.sort_by_key(|r| (r.top, r.left));
+            for r in &rects {
+                assert!(r.top >= a.separator.bottom, "bajo el separador");
+                assert!(r.left >= 0 && r.right <= l.width, "dentro del ancho");
+                assert!(r.bottom <= l.height - scale(PAD, dpi), "dentro del alto");
+                assert!(r.width() > 0 && r.height() > 0);
+            }
+            // Ningún par de controles se pisa.
+            for (i, a1) in rects.iter().enumerate() {
+                for b in &rects[i + 1..] {
+                    let separados = a1.right <= b.left
+                        || b.right <= a1.left
+                        || a1.bottom <= b.top
+                        || b.bottom <= a1.top;
+                    assert!(separados, "{a1:?} pisa a {b:?} a {dpi} DPI");
+                }
+            }
+            assert_eq!(
+                l.height - rects.iter().map(|r| r.bottom).max().unwrap_or(0),
+                scale(PAD, dpi)
+            );
+        }
+    }
+
+    #[test]
+    fn la_seccion_no_se_solapa_con_los_sliders_con_cualquier_numero_de_monitores() {
+        for dpi in [96u32, 120, 144, 192] {
+            for monitores in 0..=4usize {
+                for sp in [spec(0, 0, 0), spec(3, 8, 0), spec(12, 8, 4)] {
+                    let l = panel_layout_with(monitores, dpi, sp);
+                    let Some(a) = &l.auto else {
+                        panic!("falta la sección");
+                    };
+                    let abajo_de_sliders = l
+                        .rows
+                        .iter()
+                        .flat_map(|r| [r.label, r.percent, r.slider])
+                        .map(|r| r.bottom)
+                        .chain([l.check.bottom])
+                        .max()
+                        .unwrap_or(0);
+                    assert!(
+                        a.separator.top >= abajo_de_sliders,
+                        "{monitores} mon a {dpi}"
+                    );
+                    for r in todos(a) {
+                        assert!(r.top >= abajo_de_sliders);
+                    }
+                    // Agregar la sección solo alarga el panel; los sliders no se mueven.
+                    let base = panel_layout(monitores, dpi);
+                    assert_eq!(base.rows, l.rows);
+                    assert_eq!(base.check, l.check);
+                    assert!(l.height > base.height);
+                    assert_eq!(base.width, l.width);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sin_perfiles_la_fila_de_perfiles_no_aparece() {
+        let sin = panel_layout_with(1, 96, spec(0, 2, 0));
+        let con = panel_layout_with(1, 96, spec(3, 2, 0));
+        let (Some(a_sin), Some(a_con)) = (&sin.auto, &con.auto) else {
+            panic!("falta la sección");
+        };
+        assert!(a_sin.profiles_caption.is_none() && a_sin.profiles.is_empty());
+        assert_eq!(a_con.profiles.len(), 3);
+        assert!(a_con.profiles_caption.is_some());
+        assert!(con.height > sin.height);
+        // Tres botones caben en una fila; el cuarto abre otra.
+        let uno_fila = panel_layout_with(1, 96, spec(3, 0, 0)).height;
+        let dos_filas = panel_layout_with(1, 96, spec(4, 0, 0)).height;
+        assert_eq!(dos_filas - uno_fila, BTN_H + BTN_GAP);
+    }
+
+    #[test]
+    fn sin_reglas_no_hay_lista_y_con_recorte_hay_linea_de_mas() {
+        let sin = panel_layout_with(1, 96, spec(0, 0, 0));
+        let Some(a) = &sin.auto else {
+            panic!("falta la sección");
+        };
+        assert!(a.rules_caption.is_none() && a.rules.is_empty() && a.more.is_none());
+        let recortada = panel_layout_with(1, 96, spec(0, 2, 5));
+        let completa = panel_layout_with(1, 96, spec(0, 2, 0));
+        assert!(recortada.auto.as_ref().is_some_and(|a| a.more.is_some()));
+        assert!(recortada.height > completa.height);
     }
 
     #[test]

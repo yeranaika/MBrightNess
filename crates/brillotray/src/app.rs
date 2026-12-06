@@ -126,7 +126,10 @@ mod tray_mode {
     use brillo_core::clock::SystemClock;
     use brillo_core::config::Config;
     use brillo_core::engine::{run_with, Command, Env, Event};
-    use brillo_core::glue::{describe_errors, load_config, load_or_create_config};
+    use brillo_core::glue::{
+        describe_errors, disabled_path, exclude_disabled, load_config_filtered, load_disabled,
+        load_or_create_config,
+    };
     use brillo_core::log::{default_log_dir, Level, Logger};
     use brillo_core::paths::default_config_path;
     use brillo_core::worker::{
@@ -152,17 +155,22 @@ mod tray_mode {
     }
 
     /// Aplica a la app viva lo que depende de la config: alias, perfiles del
-    /// menú y atajos (RF-13, RF-15).
+    /// menú y atajos (RF-13, RF-15) y la sección "Automatización" del panel
+    /// (T13). `full` trae todas las reglas; `active` excluye las apagadas
+    /// desde el panel (`reglas-deshabilitadas.json`).
     fn apply_config(
-        cfg: &Config,
+        full: &Config,
+        active: &Config,
+        disabled_file: Option<&std::path::Path>,
         state: &MonitorState,
         ui: &UiHandle,
         events: Option<&EventSource>,
     ) {
-        state.set_aliases(cfg.monitores.clone());
-        ui.set_profiles(cfg.perfiles.clone());
+        state.set_aliases(active.monitores.clone());
+        ui.set_profiles(active.perfiles.clone());
+        ui.set_auto(full, disabled_file.map(std::path::Path::to_path_buf));
         if let Some(events) = events {
-            events.set_hotkeys(bindings_from_config(cfg));
+            events.set_hotkeys(bindings_from_config(active));
         }
         ui.refresh();
     }
@@ -215,7 +223,9 @@ mod tray_mode {
 
         // RNF-14: config en %APPDATA% o junto al .exe.
         let config_path: Option<PathBuf> = default_config_path();
-        let (initial, initial_errors) = match config_path.as_deref().map(load_or_create_config) {
+        let disabled_file: Option<PathBuf> = config_path.as_deref().map(disabled_path);
+        let (initial_full, initial_errors) = match config_path.as_deref().map(load_or_create_config)
+        {
             Some(Ok(cfg)) => (cfg, Vec::new()),
             Some(Err(errors)) => (Config::default(), errors),
             None => {
@@ -223,6 +233,14 @@ mod tray_mode {
                 (Config::default(), Vec::new())
             }
         };
+        // Las reglas apagadas desde el panel no rigen en el motor.
+        let initial = exclude_disabled(
+            initial_full.clone(),
+            &disabled_file
+                .as_deref()
+                .map(load_disabled)
+                .unwrap_or_default(),
+        );
         if !initial_errors.is_empty() {
             sink(
                 Level::Warn,
@@ -244,6 +262,7 @@ mod tray_mode {
         let ui_handle = ui.handle.clone();
         state.set_aliases(initial.monitores.clone());
         ui_handle.set_profiles(initial.perfiles.clone());
+        ui_handle.set_auto(&initial_full, disabled_file.clone());
         if !initial_errors.is_empty() {
             ui_handle.notify(&describe_errors(&initial_errors));
         }
@@ -283,6 +302,7 @@ mod tray_mode {
         // config anterior y avisa con línea y motivo.
         let loader = {
             let path = config_path.clone();
+            let disabled_file = disabled_file.clone();
             let (sink, notify, state, ui, events) = (
                 sink.clone(),
                 notify.clone(),
@@ -294,11 +314,19 @@ mod tray_mode {
                 let Some(path) = path.as_deref() else {
                     return Err(Vec::new());
                 };
-                match load_config(path) {
-                    Ok(cfg) => {
-                        apply_config(&cfg, &state, &ui, events.as_deref());
+                let disabled = disabled_file.clone().unwrap_or_else(|| disabled_path(path));
+                match load_config_filtered(path, &disabled) {
+                    Ok((full, active)) => {
+                        apply_config(
+                            &full,
+                            &active,
+                            Some(disabled.as_path()),
+                            &state,
+                            &ui,
+                            events.as_deref(),
+                        );
                         sink(Level::Info, "config recargada");
-                        Ok(cfg)
+                        Ok(active)
                     }
                     Err(errors) => {
                         let text = describe_errors(&errors);

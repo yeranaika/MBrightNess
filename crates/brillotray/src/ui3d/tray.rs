@@ -64,7 +64,7 @@ pub(super) struct UiState {
     pub(super) hwnd: HWND,
     icon: Option<HICON>,
     taskbar_created: u32,
-    paused: bool,
+    pub(super) paused: bool,
     pub(super) panel: Option<panel::PanelState>,
     pub(super) last_close: Option<Instant>,
     /// Estado de "Mover juntos" (se conserva entre aperturas).

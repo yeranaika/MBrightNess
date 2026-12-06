@@ -8,15 +8,19 @@
 //!   `Event::Manual` cada 100 ms por monitor, y el valor final siempre sale.
 
 use std::cell::RefCell;
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use brillo_core::engine::Event;
+use brillo_core::ipc::{IpcRequest, IpcResponse};
+use chrono::Local;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontIndirectW, CreateSolidBrush, DeleteObject, EndPaint, FillRect, FrameRect,
-    GetMonitorInfoW, GetStockObject, MonitorFromPoint, SetBkColor, SetTextColor, DEFAULT_GUI_FONT,
-    HBRUSH, HDC, HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    GetMonitorInfoW, GetStockObject, InvalidateRect, MonitorFromPoint, SetBkColor, SetTextColor,
+    DEFAULT_GUI_FONT, HBRUSH, HDC, HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
@@ -27,21 +31,36 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetCapture, SetF
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, KillTimer, PostMessageW,
     RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowTextW, ShowWindow, BM_GETCHECK,
-    BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, HMENU, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS,
-    SW_SHOW, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_COMMAND, WM_CTLCOLORBTN,
-    WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_HSCROLL, WM_PAINT, WM_SETFONT, WM_TIMER, WNDCLASSEXW,
-    WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+    BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_PUSHBUTTON, HMENU, NONCLIENTMETRICSW,
+    SPI_GETNONCLIENTMETRICS, SW_SHOW, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE,
+    WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_HSCROLL, WM_PAINT, WM_SETFONT,
+    WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_TABSTOP, WS_VISIBLE,
 };
 
-use super::layout::{detect_edge, panel_layout, place_panel, Rect as LRect, BASE_DPI};
+use super::auto_state::{
+    build_view, profile_buttons, AutoConfig, EngineStatus, MAX_PROFILES_SHOWN, MAX_RULES_SHOWN,
+};
+use super::layout::{
+    detect_edge, panel_layout_with, place_panel, AutoSpec, Rect as LRect, BASE_DPI,
+};
 use super::model::PanelModel;
 use super::theme::{system_theme, Palette, Theme};
 use super::throttle::RowThrottles;
 use super::tray::{self, with_state, WM_UI_CLOSE_PANEL};
 
 const TIMER_FLUSH: usize = 1;
+/// Refresco de la cuenta regresiva (T13): 1 vez por segundo.
+const TIMER_AUTO: usize = 2;
+const AUTO_TICK_MS: u32 = 1000;
+/// Espera máxima por el estado del motor al abrir (RNF-06: < 150 ms).
+const STATUS_WAIT: Duration = Duration::from_millis(20);
 const ID_CHECK: usize = 100;
+const ID_PAUSE: usize = 101;
+const ID_APPLY: usize = 102;
 const ID_SLIDER_BASE: usize = 200;
+const ID_PROFILE_BASE: usize = 300;
+const ID_RULE_BASE: usize = 400;
 
 pub(super) struct PanelState {
     hwnd: HWND,
@@ -51,6 +70,58 @@ pub(super) struct PanelState {
     pct_labels: Vec<HWND>,
     brush: HBRUSH,
     font: Option<HFONT>,
+    /// Sección "Automatización" (T13).
+    pub(super) auto: Option<AutoPanel>,
+}
+
+/// Casilla de una regla en la lista.
+struct RuleCtl {
+    name: String,
+    check: HWND,
+    detail: HWND,
+    enabled: bool,
+}
+
+/// Controles y estado de la sección "Automatización".
+pub(super) struct AutoPanel {
+    cfg: AutoConfig,
+    status: EngineStatus,
+    /// Respuesta pendiente de `IpcRequest::Status` (no se espera bloqueando).
+    pending: Option<Receiver<IpcResponse>>,
+    /// Últimos textos escritos: solo se tocan los controles que cambian.
+    shown: [String; 4],
+    status_h: HWND,
+    current_h: HWND,
+    next_h: HWND,
+    pause_h: HWND,
+    rules: Vec<RuleCtl>,
+}
+
+/// Pide el estado al motor; la respuesta se recoge en el siguiente tick.
+fn request_status(auto: &mut AutoPanel, events: &Sender<Event>) {
+    let (tx, rx) = channel();
+    auto.pending = events
+        .send(Event::Ipc(IpcRequest::Status, tx))
+        .ok()
+        .map(|()| rx);
+}
+
+/// Recoge la respuesta pendiente, si ya llegó. Devuelve el estado nuevo.
+fn poll_status(auto: &mut AutoPanel) -> Option<EngineStatus> {
+    let rx = auto.pending.as_ref()?;
+    match rx.try_recv() {
+        Ok(resp) => {
+            auto.pending = None;
+            let st = EngineStatus::from_response(&resp)?;
+            auto.status = st;
+            Some(st)
+        }
+        Err(std::sync::mpsc::TryRecvError::Empty) => None,
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            auto.pending = None;
+            None
+        }
+    }
 }
 
 /// Datos que las `wndproc` necesitan para pintar sin tocar el estado
@@ -64,6 +135,8 @@ struct PaintInfo {
     border: u32,
     disabled_hwnds: Vec<isize>,
     host: isize,
+    /// Línea sobre la sección "Automatización".
+    separator: Option<RECT>,
 }
 
 thread_local! {
@@ -194,7 +267,20 @@ pub(super) fn open(anchor: (i32, i32)) {
     let theme = system_theme();
     let palette = Palette::for_theme(theme);
     let (dpi, monitor, work) = monitor_geometry(anchor);
-    let layout = panel_layout(model.rows.len(), dpi);
+    let (auto_cfg, profile_names) =
+        with_state(|s| (s.handle.auto_config(), s.handle.profile_names())).unwrap_or_default();
+    let buttons = profile_buttons(&profile_names);
+    let rule_rows = auto_cfg.rule_rows();
+    let rules_shown = rule_rows.len().min(MAX_RULES_SHOWN);
+    let layout = panel_layout_with(
+        model.rows.len(),
+        dpi,
+        Some(AutoSpec {
+            profiles: buttons.len(),
+            rules: rules_shown,
+            rules_hidden: rule_rows.len() - rules_shown,
+        }),
+    );
     let pos = place_panel(
         (layout.width, layout.height),
         anchor,
@@ -328,6 +414,111 @@ pub(super) fn open(anchor: (i32, i32)) {
             let _ = SetWindowTheme(check, w!("DarkMode_Explorer"), PCWSTR::null());
         }
 
+        // Sección "Automatización" (T13).
+        let mut separator = None;
+        let mut auto_panel = None;
+        if let Some(a) = &layout.auto {
+            separator = Some(RECT {
+                left: a.separator.left,
+                top: a.separator.top,
+                right: a.separator.right,
+                bottom: a.separator.bottom,
+            });
+            let label = |text: &str, r: &LRect| {
+                child(
+                    w!("STATIC"),
+                    text,
+                    WINDOW_STYLE(SS_LEFT | SS_NOPREFIX),
+                    r,
+                    0,
+                )
+            };
+            label("Automatización", &a.title);
+            let (status, pending) = initial_status();
+            let view = build_view(&auto_cfg, status, Local::now());
+            let status_h = label(&view.status, &a.status);
+            let current_h = label(&view.current, &a.current);
+            let next_h = label(&view.next, &a.next);
+            let push = WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP;
+            let pause_h = child(w!("BUTTON"), view.pause_label, push, &a.pause, ID_PAUSE);
+            let apply_h = child(w!("BUTTON"), "Aplicar ahora", push, &a.apply, ID_APPLY);
+            let mut themed = vec![pause_h, apply_h];
+            if let Some(cap) = &a.profiles_caption {
+                label("Perfiles", cap);
+            }
+            for (b, r) in buttons.iter().zip(&a.profiles) {
+                themed.push(child(
+                    w!("BUTTON"),
+                    &b.label.replace('&', "&&"),
+                    push,
+                    r,
+                    ID_PROFILE_BASE + b.index,
+                ));
+            }
+            if let Some(cap) = &a.rules_caption {
+                label("Reglas", cap);
+            }
+            let mut rules = Vec::new();
+            for (i, (row, r)) in rule_rows.iter().zip(&a.rules).enumerate() {
+                let check = child(
+                    w!("BUTTON"),
+                    &row.name.replace('&', "&&"),
+                    WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
+                    &r.check,
+                    ID_RULE_BASE + i,
+                );
+                send_msg(
+                    check,
+                    BM_SETCHECK,
+                    WPARAM(usize::from(row.enabled)),
+                    LPARAM(0),
+                );
+                let detail = child(
+                    w!("STATIC"),
+                    &row.detail(),
+                    WINDOW_STYLE(SS_LEFT | SS_NOPREFIX),
+                    &r.detail,
+                    0,
+                );
+                if !row.enabled {
+                    disabled_hwnds.push(detail.0 as isize);
+                }
+                themed.push(check);
+                rules.push(RuleCtl {
+                    name: row.name.clone(),
+                    check,
+                    detail,
+                    enabled: row.enabled,
+                });
+            }
+            if let Some(more) = &a.more {
+                let hidden = rule_rows.len() - rules_shown;
+                let h = label(&format!("+{hidden} reglas más (en config.toml)"), more);
+                disabled_hwnds.push(h.0 as isize);
+            }
+            if dark {
+                for h in themed {
+                    let _ = SetWindowTheme(h, w!("DarkMode_Explorer"), PCWSTR::null());
+                }
+            }
+            auto_panel = Some(AutoPanel {
+                cfg: auto_cfg,
+                status,
+                pending,
+                shown: [
+                    view.status,
+                    view.current,
+                    view.next,
+                    view.pause_label.to_string(),
+                ],
+                status_h,
+                current_h,
+                next_h,
+                pause_h,
+                rules,
+            });
+        }
+
         let brush = CreateSolidBrush(COLORREF(palette.background.colorref()));
         PAINT.with(|p| {
             *p.borrow_mut() = Some(PaintInfo {
@@ -338,6 +529,7 @@ pub(super) fn open(anchor: (i32, i32)) {
                 border: palette.border.colorref(),
                 disabled_hwnds,
                 host: host.0 as isize,
+                separator,
             });
         });
         let first_enabled = model
@@ -355,10 +547,14 @@ pub(super) fn open(anchor: (i32, i32)) {
                 pct_labels,
                 brush,
                 font,
+                auto: auto_panel,
             });
         });
 
         let _ = ShowWindow(hwnd, SW_SHOW);
+        if with_state(|s| s.panel.as_ref().is_some_and(|p| p.auto.is_some())).unwrap_or(false) {
+            SetTimer(Some(hwnd), TIMER_AUTO, AUTO_TICK_MS, None);
+        }
         let _ = SetForegroundWindow(hwnd);
         if let Some(h) = first_enabled {
             let _ = SetFocus(Some(h));
@@ -393,6 +589,7 @@ pub(super) fn close() {
     // destruir la ventana que los usaba.
     unsafe {
         let _ = KillTimer(Some(p.hwnd), TIMER_FLUSH);
+        let _ = KillTimer(Some(p.hwnd), TIMER_AUTO);
         let _ = DestroyWindow(p.hwnd);
         let _ = DeleteObject(HGDIOBJ(p.brush.0));
         if let Some(f) = p.font {
@@ -546,6 +743,189 @@ fn on_check(check: HWND) {
     });
 }
 
+/// Estado del motor al abrir: espera un instante la respuesta y, si no llega,
+/// la deja pendiente para el primer tick.
+fn initial_status() -> (EngineStatus, Option<Receiver<IpcResponse>>) {
+    let (tx, rx) = channel();
+    let sent =
+        with_state(|s| s.events.send(Event::Ipc(IpcRequest::Status, tx)).is_ok()).unwrap_or(false);
+    if !sent {
+        return (EngineStatus::default(), None);
+    }
+    match rx.recv_timeout(STATUS_WAIT) {
+        Ok(resp) => match EngineStatus::from_response(&resp) {
+            Some(st) => {
+                with_state(|s| s.paused = st.paused);
+                (st, None)
+            }
+            None => (EngineStatus::default(), None),
+        },
+        Err(_) => (EngineStatus::default(), Some(rx)),
+    }
+}
+
+/// Reescribe solo los textos de la sección que cambiaron (no repinta el resto
+/// de la ventana ni toca monitores/DDC).
+fn refresh_auto_texts() {
+    let updates = with_state(|s| {
+        let a = s.panel.as_mut()?.auto.as_mut()?;
+        let view = build_view(&a.cfg, a.status, Local::now());
+        let new = [
+            view.status,
+            view.current,
+            view.next,
+            view.pause_label.to_string(),
+        ];
+        let targets = [a.status_h, a.current_h, a.next_h, a.pause_h];
+        let mut out = Vec::new();
+        for ((shown, text), h) in a.shown.iter_mut().zip(new).zip(targets) {
+            if *shown != text {
+                out.push((h, text.clone()));
+                *shown = text;
+            }
+        }
+        Some(out)
+    })
+    .flatten()
+    .unwrap_or_default();
+    for (h, text) in updates {
+        set_text(h, &text);
+    }
+}
+
+/// Marca (o desmarca) un control de texto como apagado y lo repinta.
+fn set_grey(h: HWND, grey: bool) {
+    PAINT.with(|c| {
+        if let Ok(mut c) = c.try_borrow_mut() {
+            if let Some(info) = c.as_mut() {
+                let id = h.0 as isize;
+                info.disabled_hwnds.retain(|x| *x != id);
+                if grey {
+                    info.disabled_hwnds.push(id);
+                }
+            }
+        }
+    });
+    // SAFETY: `h` es un control vivo del panel abierto.
+    unsafe {
+        let _ = InvalidateRect(Some(h), None, true);
+    }
+}
+
+/// Tick de 1 s: recoge el estado del motor, sincroniza las reglas con la
+/// config recargada y actualiza los textos que cambiaron.
+fn on_auto_tick() {
+    let sync = with_state(|s| {
+        let a = s.panel.as_mut()?.auto.as_mut()?;
+        if let Some(st) = poll_status(a) {
+            s.paused = st.paused;
+        }
+        if a.pending.is_none() {
+            request_status(a, &s.events);
+        }
+        let fresh = s.handle.auto_config();
+        if fresh.layout_key() == a.cfg.layout_key() {
+            a.cfg = fresh;
+        }
+        let mut changed = Vec::new();
+        for r in &mut a.rules {
+            let on = a.cfg.is_enabled(&r.name);
+            if r.enabled != on {
+                r.enabled = on;
+                changed.push((r.check, r.detail, on));
+            }
+        }
+        Some(changed)
+    })
+    .flatten()
+    .unwrap_or_default();
+    for (check, detail, on) in sync {
+        // SAFETY: control vivo; BM_SETCHECK no notifica al padre.
+        unsafe {
+            send_msg(check, BM_SETCHECK, WPARAM(usize::from(on)), LPARAM(0));
+        }
+        set_grey(detail, !on);
+    }
+    refresh_auto_texts();
+}
+
+fn on_pause() {
+    with_state(|s| {
+        let a = s.panel.as_mut()?.auto.as_mut()?;
+        let paused = !a.status.paused;
+        a.status.paused = paused;
+        s.paused = paused;
+        let _ = s.events.send(if paused {
+            Event::PauseAuto
+        } else {
+            Event::ResumeAuto
+        });
+        // Descarta una respuesta vieja y pide una nueva (el motor atiende en orden).
+        request_status(a, &s.events);
+        Some(())
+    });
+    refresh_auto_texts();
+}
+
+fn on_apply() {
+    let (tx, _rx) = channel();
+    with_state(|s| {
+        let _ = s.events.send(Event::Ipc(IpcRequest::Apply, tx));
+    });
+}
+
+fn on_profile(index: usize) {
+    with_state(|s| {
+        if let Some(actions) = s.handle.profile_actions(index) {
+            let _ = s.events.send(Event::Manual { actions });
+        }
+    });
+}
+
+fn on_rule(index: usize, check: HWND) {
+    // SAFETY: `check` es el control que envió BN_CLICKED.
+    let checked = unsafe { send_msg(check, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 != 0 };
+    let job = with_state(|s| {
+        let name = s
+            .panel
+            .as_ref()?
+            .auto
+            .as_ref()?
+            .rules
+            .get(index)?
+            .name
+            .clone();
+        Some((name, s.handle.clone()))
+    })
+    .flatten();
+    let Some((name, handle)) = job else { return };
+    match handle.set_rule_enabled(&name, checked) {
+        Ok(()) => {
+            let detail = with_state(|s| {
+                let a = s.panel.as_mut()?.auto.as_mut()?;
+                a.cfg.set_enabled(&name, checked);
+                let r = a.rules.get_mut(index)?;
+                r.enabled = checked;
+                let _ = s.events.send(Event::ConfigChanged);
+                Some(r.detail)
+            })
+            .flatten();
+            if let Some(d) = detail {
+                set_grey(d, !checked);
+            }
+            refresh_auto_texts();
+        }
+        Err(e) => {
+            // No se pudo guardar: la casilla vuelve a su estado real.
+            // SAFETY: control vivo; BM_SETCHECK no notifica al padre.
+            unsafe {
+                send_msg(check, BM_SETCHECK, WPARAM(usize::from(!checked)), LPARAM(0));
+            }
+            handle.notify(&e);
+        }
+    }
+}
+
 fn paint_colors(hdc: HDC, hwnd_ctl: isize) -> Option<LRESULT> {
     PAINT.with(|c| {
         let c = c.try_borrow().ok()?;
@@ -586,17 +966,25 @@ unsafe extern "system" fn panel_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_PAINT => {
-            let border = PAINT.with(|c| c.try_borrow().ok()?.as_ref().map(|i| i.border));
+            let border = PAINT.with(|c| {
+                c.try_borrow()
+                    .ok()?
+                    .as_ref()
+                    .map(|i| (i.border, i.separator))
+            });
             let mut ps = PAINTSTRUCT::default();
             // SAFETY: par BeginPaint/EndPaint con estructura local; el pincel
             // temporal se borra antes de salir.
             unsafe {
                 let hdc = BeginPaint(hwnd, &mut ps);
-                if let Some(color) = border {
+                if let Some((color, separator)) = border {
                     let mut r = RECT::default();
                     let _ = GetClientRect(hwnd, &mut r);
                     let b = CreateSolidBrush(COLORREF(color));
                     FrameRect(hdc, &r, b);
+                    if let Some(sep) = separator {
+                        FillRect(hdc, &sep, b);
+                    }
                     let _ = DeleteObject(HGDIOBJ(b.0));
                 }
                 let _ = EndPaint(hwnd, &ps);
@@ -621,14 +1009,27 @@ unsafe extern "system" fn panel_proc(
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
-            if id == ID_CHECK && code == BN_CLICKED {
-                on_check(HWND(lparam.0 as *mut _));
+            if code == BN_CLICKED {
+                match id {
+                    ID_CHECK => on_check(HWND(lparam.0 as *mut _)),
+                    ID_PAUSE => on_pause(),
+                    ID_APPLY => on_apply(),
+                    i if (ID_PROFILE_BASE..ID_PROFILE_BASE + MAX_PROFILES_SHOWN).contains(&i) => {
+                        on_profile(i - ID_PROFILE_BASE)
+                    }
+                    i if (ID_RULE_BASE..ID_RULE_BASE + MAX_RULES_SHOWN).contains(&i) => {
+                        on_rule(i - ID_RULE_BASE, HWND(lparam.0 as *mut _))
+                    }
+                    _ => {}
+                }
             }
             LRESULT(0)
         }
         WM_TIMER => {
             if wparam.0 == TIMER_FLUSH {
                 on_timer(hwnd);
+            } else if wparam.0 == TIMER_AUTO {
+                on_auto_tick();
             }
             LRESULT(0)
         }

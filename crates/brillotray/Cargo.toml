@@ -16,6 +16,7 @@ brillo-core = { workspace = true }
 brillo-win = { workspace = true }
 brillo-ui = { workspace = true }
 pico-args = "0.5"
+chrono = { workspace = true }
 serde_json = { workspace = true }
 
 # UI nativa Win32 (SPEC: Shell_NotifyIconW + TRACKBAR_CLASS). Solo en Windows.
