@@ -22,6 +22,7 @@
 //! alimenta `monitors`; no se necesita DDC real.
 #![allow(dead_code)] // T10 conecta este módulo desde main.rs/app.rs.
 
+pub mod auto_state;
 pub mod icon;
 pub mod layout;
 pub mod model;
@@ -33,14 +34,18 @@ mod panel;
 #[cfg(windows)]
 mod tray;
 
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
-use brillo_core::config::Perfil;
+use brillo_core::config::{Config, Perfil};
 use brillo_core::engine::Event;
+use brillo_core::glue::{load_disabled, save_disabled};
 use brillo_core::model::{Action, MonitorInfo};
 
+pub use auto_state::AutoConfig;
 pub use model::MenuAction;
 
 /// Error al crear la UI.
@@ -62,6 +67,16 @@ struct Shared {
     profiles: Mutex<Vec<Perfil>>,
     /// Avisos pendientes de mostrar como globo de la bandeja.
     notices: Mutex<Vec<String>>,
+    /// Reglas, perfiles y reglas apagadas para la sección "Automatización".
+    auto: Mutex<AutoShared>,
+}
+
+/// Estado compartido de la sección "Automatización" (T13).
+#[derive(Default)]
+struct AutoShared {
+    config: AutoConfig,
+    /// `reglas-deshabilitadas.json`; `None` si no se conoce la carpeta de config.
+    disabled_file: Option<PathBuf>,
 }
 
 /// Mensajes que otros hilos pueden enviar a la UI.
@@ -89,6 +104,55 @@ impl UiHandle {
         if let Ok(mut p) = self.shared.profiles.lock() {
             *p = profiles;
         }
+    }
+
+    /// Guarda la config **completa** (con todas las reglas) para la sección
+    /// "Automatización" del panel y relee las reglas apagadas de
+    /// `disabled_file` (T13). Lo llama la integración tras cada recarga.
+    pub fn set_auto(&self, cfg: &Config, disabled_file: Option<PathBuf>) {
+        let disabled = disabled_file
+            .as_deref()
+            .map(load_disabled)
+            .unwrap_or_default();
+        if let Ok(mut a) = self.shared.auto.lock() {
+            a.config = AutoConfig::from_config(cfg, disabled);
+            a.disabled_file = disabled_file;
+        }
+    }
+
+    /// Copia de lo que la sección "Automatización" necesita de la config.
+    pub fn auto_config(&self) -> AutoConfig {
+        self.shared
+            .auto
+            .lock()
+            .map(|a| a.config.clone())
+            .unwrap_or_default()
+    }
+
+    /// Enciende o apaga la regla `name` y guarda el conjunto en
+    /// `reglas-deshabilitadas.json` (nunca en `config.toml`). Devuelve el
+    /// texto del error si no se pudo guardar; en ese caso el estado en
+    /// memoria no cambia. Tras un `Ok`, la integración debe pedir recargar la
+    /// config (`Event::ConfigChanged`) para que el motor excluya la regla.
+    pub fn set_rule_enabled(&self, name: &str, enabled: bool) -> Result<(), String> {
+        let mut a = self
+            .shared
+            .auto
+            .lock()
+            .map_err(|_| "estado de automatización no disponible".to_string())?;
+        let mut next: BTreeSet<String> = a.config.disabled.clone();
+        if enabled {
+            next.remove(name);
+        } else {
+            next.insert(name.to_owned());
+        }
+        match a.disabled_file.as_deref() {
+            Some(path) => save_disabled(path, &next)
+                .map_err(|e| format!("no se pudo guardar {}: {e}", path.display()))?,
+            None => return Err("no hay carpeta de configuración".to_string()),
+        }
+        a.config.disabled = next;
+        Ok(())
     }
 
     /// Nombres de los perfiles, en orden.
@@ -259,6 +323,100 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn handle_apaga_y_enciende_reglas_en_el_json_y_no_en_el_toml() {
+        let dir = std::env::temp_dir().join(format!("brillotray-ui-t13-{}", std::process::id()));
+        let toml = dir.join("config.toml");
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(&toml, brillo_core::config::default_config());
+        let cfg =
+            brillo_core::config::parse(brillo_core::config::default_config()).unwrap_or_default();
+        let json = brillo_core::glue::disabled_path(&toml);
+
+        let h = UiHandle::default();
+        assert!(h.set_rule_enabled("noche", false).is_err(), "sin ruta");
+        h.set_auto(&cfg, Some(json.clone()));
+        assert!(h.auto_config().is_enabled("noche"));
+
+        assert!(h.set_rule_enabled("noche", false).is_ok());
+        assert!(!h.auto_config().is_enabled("noche"));
+        assert!(load_disabled(&json).contains("noche"));
+        // Una recarga (set_auto) conserva lo guardado.
+        h.set_auto(&cfg, Some(json.clone()));
+        assert!(!h.auto_config().is_enabled("noche"));
+        // config.toml intacto.
+        let texto = std::fs::read_to_string(&toml).unwrap_or_default();
+        assert_eq!(texto, brillo_core::config::default_config());
+
+        assert!(h.set_rule_enabled("noche", true).is_ok());
+        assert!(h.auto_config().is_enabled("noche"));
+        assert!(!json.exists(), "sin reglas apagadas no queda archivo");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn botones_de_perfil_con_y_sin_perfiles() {
+        let h = UiHandle::default();
+        assert!(auto_state::profile_buttons(&h.profile_names()).is_empty());
+        let perfil = |n: &str| Perfil {
+            nombre: n.into(),
+            acciones: vec![Action {
+                target: Target::All,
+                level: Level::Abs(30),
+                fade_ms: 0,
+            }],
+        };
+        h.set_profiles(vec![perfil("cine"), perfil("lectura")]);
+        let botones = auto_state::profile_buttons(&h.profile_names());
+        assert_eq!(botones.len(), 2);
+        assert_eq!(
+            (botones[1].index, botones[1].label.as_str()),
+            (1, "lectura")
+        );
+        // El índice del botón es el que resuelve profile_actions (mismo camino que el menú).
+        assert!(h.profile_actions(botones[1].index).is_some());
+        h.set_profiles(Vec::new());
+        assert!(auto_state::profile_buttons(&h.profile_names()).is_empty());
+    }
+
+    #[test]
+    fn una_regla_apagada_se_excluye_al_recargar_y_la_config_completa_la_conserva() {
+        let dir = std::env::temp_dir().join(format!("brillotray-ui-t13x-{}", std::process::id()));
+        let toml = dir.join("config.toml");
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(&toml, brillo_core::config::default_config());
+        let json = brillo_core::glue::disabled_path(&toml);
+        let (full, _) = brillo_core::glue::load_config_filtered(&toml, &json)
+            .unwrap_or_else(|_| (Config::default(), Config::default()));
+        let h = UiHandle::default();
+        h.set_auto(&full, Some(json.clone()));
+        assert!(h.set_rule_enabled("noche", false).is_ok());
+        let (full2, activa) = brillo_core::glue::load_config_filtered(&toml, &json)
+            .unwrap_or_else(|_| (Config::default(), Config::default()));
+        assert_eq!(full2.reglas.len(), full.reglas.len());
+        assert_eq!(activa.reglas.len(), full.reglas.len() - 1);
+        assert!(activa.reglas.iter().all(|r| r.name != "noche"));
+        // El panel sigue listando la regla (apagada) tras la recarga.
+        h.set_auto(&full2, Some(json.clone()));
+        let filas = h.auto_config().rule_rows();
+        assert!(filas.iter().any(|f| f.name == "noche" && !f.enabled));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handle_no_cambia_el_estado_si_no_puede_guardar() {
+        let cfg =
+            brillo_core::config::parse(brillo_core::config::default_config()).unwrap_or_default();
+        let h = UiHandle::default();
+        // La "carpeta" es un archivo: create_dir_all/escritura fallan.
+        let file = std::env::temp_dir().join(format!("brillotray-ui-t13f-{}", std::process::id()));
+        let _ = std::fs::write(&file, "x");
+        h.set_auto(&cfg, Some(file.join("reglas-deshabilitadas.json")));
+        assert!(h.set_rule_enabled("noche", false).is_err());
+        assert!(h.auto_config().is_enabled("noche"));
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]

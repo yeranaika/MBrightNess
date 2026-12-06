@@ -54,6 +54,7 @@ dependencies = [
  "brillo-core",
  "brillo-ui",
  "brillo-win",
+ "chrono",
  "embed-resource",
  "pico-args",
  "serde_json",
