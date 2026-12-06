@@ -603,3 +603,91 @@ pueda **minimizar o cerrar sin que se apague la app**.
 - Prueba en Windows: abrir "Ajustes", mover un slider → el panel lo refleja;
   cerrar con la X → la app sigue viva (icono en bandeja) y la automatización
   aplica la próxima regla; reabrir → el estado sigue igual; "Salir" → sale todo.
+
+---
+
+## Extensión T15 — Creador de reglas por intervalo de horario (pedido del usuario, 2026-12-05)
+
+### Por qué
+Los perfiles funcionan, pero no hay forma de crear una automatización desde la
+app: hoy las reglas se escriben a mano en `config.toml`.
+
+### Qué
+1. **Formulario "Nueva regla"** en la ventana de Ajustes (T14) que pide:
+   - Nombre (obligatorio, sin repetir un nombre existente).
+   - **Desde HH:MM** y **hasta HH:MM** (intervalo).
+   - **Brillo del intervalo** (0–100) y **brillo fuera del intervalo** (0–100,
+     por defecto el que se pida; si se deja en blanco se genera solo la regla de
+     encendido).
+   - Días (`todos` | `lun-vie` | `sab-dom` | lista `lun,mie,vie`), por defecto `todos`.
+2. **Generación**: el intervalo se traduce al modelo de reglas de estado de la
+   SPEC (la última cuya hora pasó hoy rige):
+   - `[[regla]]` en `desde` → `brillo = { todos = X }`
+   - `[[regla]]` en `hasta` → `brillo = { todos = Y }` (si se dio brillo exterior)
+   - `nombre` = nombre dado + sufijo si hace falta para no repetir; `dias` = elegido.
+3. **Persistencia**: agregar el bloque al FINAL de `%APPDATA%\BrilloTray\config.toml`
+   con una función nueva en un archivo nuevo (`brillo-core/src/config_write.rs`),
+   sin reformatear ni reordenar el archivo del usuario. Después de escribir se
+   re-parsea: si el resultado es inválido se **revierte** (backup `config.toml.bak`
+   antes de escribir) y se muestra el error con su número de línea. `config.toml`
+   NO se toca si la validación previa falla.
+4. Tras guardar, la app recarga la config (`reload`) y la nueva regla aparece en
+   la lista de reglas del panel.
+
+### Fuera de alcance
+- Editar o borrar reglas existentes (solo crear).
+- Reglas de evento/app desde la UI (solo intervalos de hora).
+
+### Aceptación
+- `fmt`/`clippy -D warnings -D unwrap/expect`/`test`/`check windows` en verde.
+- Prueba unitaria: generar dos intervalos → el TOML resultante parsea, contiene
+  las 2–4 reglas esperadas, y un nombre duplicado o una hora inválida produce
+  error sin modificar el archivo original (backup se restaura).
+- Prueba manual: crear un intervalo desde la ventana de Ajustes y verlo aplicarse.
+
+---
+
+## Extensión T16 — API REST local (pedido del usuario, 2026-12-05)
+
+### Por qué
+El usuario quiere que un **modelo de IA local** pueda hablar con la app mientras
+esté activa (p. ej. "baja el brillo") sin tocar la GUI.
+
+### Qué
+1. **Servidor HTTP escuchando en `127.0.0.1`** mientras la app corre (hilo propio,
+   `std::net::TcpListener` + parser HTTP/1.1 mínimo; **sin dependencias nuevas**).
+   Puerto y habilitación en `config.toml`:
+   ```toml
+   [api]
+   habilitada = true
+   puerto = 8765
+   ```
+   Por defecto `habilitada = true`, puerto `8765`. Si el puerto está ocupado se
+   reintenta +1 hasta 5 puertos y se loguea el elegido; si ninguno sirve, la API
+   queda deshabilitada y la app sigue normal (nunca debe caerse por esto).
+2. **Endpoints** (respuesta JSON `{"ok":bool,"code":int,"data":…,"error":…}`,
+   mismos códigos que el CLI: 0 ok, 1 uso, 2 monitor no encontrado, 3 DDC,
+   4 config, 5 app no responde):
+   - `GET  /estado` → estado general (monitores, pausa, override, regla vigente).
+   - `GET  /monitores` → alias, id estable y brillo actual.
+   - `POST /brillo`     `{"valor": 40}` o `{"todos": 40, "principal": 30}` (0–100, `+N`/`-N`).
+   - `POST /pausar` · `POST /reanudar` · `POST /aplicar`.
+   - `POST /regla`      `{"nombre": "noche"}`.
+   - `POST /perfil`     `{"nombre": "cine"}`.
+   - `GET  /salud` → `{"ok":true,…}` (para health checks).
+3. **Seguridad**: solo `127.0.0.1` (nunca 0.0.0.0), sin TLS (loopback), acepta
+   solo rutas del listado (404 para el resto), ignora cuerpos sin `Content-Length`
+   y limita el cuerpo a 4 KB. Sin autenticación (loopback).
+4. Las respuestas salen por el mismo canal que el CLI usa hoy (el `UiHandle` /
+   eventos del motor), sin duplicar lógica de negocio.
+
+### Fuera de alcance
+- Autenticación/TLS, binding en red, webhooks, SSE.
+
+### Aceptación
+- `fmt`/`clippy -D warnings -D unwrap/expect`/`test`/`check windows` en verde.
+- Tests de unidad del parser de peticiones (ruta, método, JSON, límites) en el
+  módulo nuevo.
+- Prueba manual en Windows: con la app corriendo, `curl http://127.0.0.1:8765/salud`
+  y `curl -X POST http://127.0.0.1:8765/brillo -d "{\"valor\":40}"` desde una
+  terminal; verificar que el brillo cambia y que la app sigue viva.
