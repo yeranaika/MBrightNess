@@ -565,3 +565,41 @@ El panel de T7 gana una sección "Automatización" debajo de los controles de br
 
 Aceptación: pruebas unitarias del estado del panel; `fmt`/`clippy` en verde;
 el panel sigue abriendo en < 150 ms.
+
+---
+
+## Extensión T14 — Ventana de ajustes independiente (pedido del usuario, 2026-12-05)
+
+### Por qué
+Hoy el panel es un `WS_POPUP` sin marco (`WS_EX_TOOLWINDOW | WS_EX_TOPMOST`): se
+cierra al hacer clic fuera y no tiene minimizar/cerrar. El usuario quiere una
+**ventana normal de Windows** para configurar brillo y automatizaciones, que se
+pueda **minimizar o cerrar sin que se apague la app**.
+
+### Qué
+1. **Nueva ventana de ajustes** (`WS_OVERLAPPEDWINDOW`: título, minimizar,
+   maximizar, cerrar) con el MISMO contenido que el panel: controles por monitor,
+   "Mover juntos" y la sección "Automatización" (T13).
+2. **Apertura**: botón "Ajustes" en el panel y/o ítem "Ajustes" en el menú de
+   bandeja. La ventana no es topmost.
+3. **Minimizar o cerrar (X) = ocultar**, nunca terminar: la app sigue en la
+   bandeja y las automatizaciones siguen corriendo. Solo el ítem **Salir** del
+   menú de bandeja termina el proceso (y entonces sí destruye la ventana).
+4. **Estado compartido**: un solo `UiHandle`; cambiar un control en la ventana se
+   refleja en el panel y viceversa (sin duplicar estado ni lógica).
+5. **Sin duplicar lógica**: reutiliza `auto_state`, `layout` (`AutoSpec`/`AutoRects`),
+   `glue` y el manejo de clics ya existentes. El pintado de la sección de
+   automatización se factoriza para que panel y ventana lo usen igual.
+6. La ventana se crea una vez y se oculta con `SW_HIDE` en `WM_CLOSE`; se
+   destruye solo al salir de la app.
+
+### Fuera de alcance
+- Persistir posición/tamaño de la ventana entre sesiones (versión futura).
+- Cambiar el diseño de la bandeja ni el comportamiento del `WS_POPUP`.
+
+### Aceptación
+- `cargo fmt --check`, `clippy -D warnings -D unwrap/expect`,
+  `cargo test --workspace`, `check --target x86_64-pc-windows-gnu` en verde.
+- Prueba en Windows: abrir "Ajustes", mover un slider → el panel lo refleja;
+  cerrar con la X → la app sigue viva (icono en bandeja) y la automatización
+  aplica la próxima regla; reabrir → el estado sigue igual; "Salir" → sale todo.
