@@ -15,6 +15,10 @@ toml = "1.2.3"
 
 [dev-dependencies]
 chrono-tz = "0.10"
+# T10: las pruebas de aceptación usan la lógica pura de las otras capas
+# (conversión DDC, reintentos, parser de atajos, menú) sin cruzar tipos del núcleo.
+brillo-win = { workspace = true }
+brillotray = { path = "../brillotray" }
 
 [lints]
 workspace = true
