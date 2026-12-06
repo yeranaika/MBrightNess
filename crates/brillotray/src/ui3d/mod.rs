@@ -23,6 +23,7 @@
 #![allow(dead_code)] // T10 conecta este módulo desde main.rs/app.rs.
 
 pub mod auto_state;
+pub mod clock;
 pub mod icon;
 pub mod layout;
 pub mod model;

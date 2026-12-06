@@ -1,10 +1,14 @@
 //! Panel emergente sin bordes junto a la bandeja (RF-06): un `TRACKBAR_CLASS`
 //! por monitor, su porcentaje y la casilla "Mover juntos". Solo Windows.
 //!
-//! T14: el mismo contenido (`build_window`) también se usa en la ventana de
-//! ajustes independiente (`WS_OVERLAPPEDWINDOW`), que se crea una vez, se
-//! oculta con la X y comparte estado con el panel (`UiHandle`, modelo y
-//! `s.link_all`): mover un control en una se refleja en la otra.
+//! T14: `build_window` también crea la ventana de ajustes independiente
+//! (`WS_OVERLAPPEDWINDOW`), que se crea una vez y se oculta con la X.
+//!
+//! T17: la ventana de ajustes contiene SOLO automatizaciones: lista de reglas
+//! (casilla + botón "Eliminar" con confirmación) y el formulario "Nueva regla"
+//! con relojes digitales HH:MM. No tiene monitores, sliders ni timers: oculta
+//! o en reposo no repinta nada. El timer de 1 s existe solo en el panel
+//! emergente (cuenta regresiva) y muere con él.
 //!
 //! * El panel se crea al abrir y se destruye al cerrar: así toma el DPI y el
 //!   tema vigentes cada vez (RNF-11, RNF-12) y en reposo no ocupa nada (RNF-02).
@@ -16,7 +20,8 @@ use std::cell::RefCell;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use brillo_core::config_write::{guardar_intervalo, FormularioRegla};
+use brillo_core::config::Config;
+use brillo_core::config_write::{borrar_regla, guardar_intervalo, FormularioRegla};
 use brillo_core::engine::Event;
 use brillo_core::glue::disabled_path;
 use brillo_core::ipc::{IpcRequest, IpcResponse};
@@ -41,54 +46,47 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetCapture, SetF
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetParent, GetWindowRect,
     GetWindowTextW, IsChild, IsDialogMessageW, IsWindowVisible, KillTimer, LoadCursorW,
-    PostMessageW, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW,
-    ShowWindow, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_PUSHBUTTON, HMENU,
-    IDC_ARROW, MSG, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-    SW_RESTORE, SW_SHOW, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE,
-    WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_HSCROLL,
-    WM_PAINT, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
+    MessageBoxW, PostMessageW, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowPos,
+    SetWindowTextW, ShowWindow, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX,
+    BS_PUSHBUTTON, HMENU, IDC_ARROW, IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MSG,
+    NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
+    SW_SHOW, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_HSCROLL, WM_PAINT,
+    WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
 };
 
 use super::auto_state::{
     build_view, profile_buttons, AutoConfig, EngineStatus, MAX_PROFILES_SHOWN, MAX_RULES_SHOWN,
 };
+use super::clock::ClockTime;
 use super::layout::{
-    detect_edge, panel_layout_form, place_panel, AutoSpec, Rect as LRect, BASE_DPI, FORM_FIELDS,
+    detect_edge, ids, panel_layout_full, place_panel, settings_layout, AutoSpec, ClockRects,
+    FieldRects, Rect as LRect, BASE_DPI,
 };
 use super::model::PanelModel;
 use super::theme::{system_theme, Palette, Theme};
 use super::throttle::RowThrottles;
 use super::tray::{self, with_state, WM_UI_CLOSE_PANEL, WM_UI_REBUILD_SETTINGS};
-use super::window_state::{WinCmd, WinEvent};
+use super::window_state::{repaint_interval, WinCmd, WinEvent};
 
 const TIMER_FLUSH: usize = 1;
-/// Refresco de la cuenta regresiva (T13): 1 vez por segundo.
+/// Refresco de la cuenta regresiva (T13): solo en el panel emergente.
 const TIMER_AUTO: usize = 2;
-const AUTO_TICK_MS: u32 = 1000;
 /// Espera máxima por el estado del motor al abrir (RNF-06: < 150 ms).
 const STATUS_WAIT: Duration = Duration::from_millis(20);
-const ID_CHECK: usize = 100;
-const ID_PAUSE: usize = 101;
-const ID_APPLY: usize = 102;
-/// Botón "Ajustes" del panel emergente (T14).
-const ID_SETTINGS: usize = 103;
-const ID_SLIDER_BASE: usize = 200;
-const ID_PROFILE_BASE: usize = 300;
-const ID_RULE_BASE: usize = 400;
-/// Cuadros de texto del formulario "Nueva regla" (T15): 500 + índice de campo.
-const ID_FORM_BASE: usize = 500;
-/// Botón "Crear" del formulario.
-const ID_FORM_CREATE: usize = 510;
 /// `IDOK`: Enter dentro de un cuadro de texto (lo envía `IsDialogMessageW`).
 const ID_OK: usize = 1;
-/// Etiquetas de los campos, en el orden de `FormRects::fields`.
-const FORM_LABELS: [&str; FORM_FIELDS] =
-    ["Nombre", "Desde", "Hasta", "Brillo %", "Fuera %", "Días"];
-/// Largo máximo de cada campo (en caracteres).
-const FORM_LIMITS: [usize; FORM_FIELDS] = [60, 5, 5, 4, 4, 40];
+/// `IDCANCEL`: Esc (lo envía `IsDialogMessageW`).
+const ID_CANCEL: usize = 2;
 /// Valor inicial del campo "Días".
 const FORM_DEFAULT_DAYS: &str = "todos";
+/// Largo máximo de los cuadros de texto del formulario.
+const LIMIT_NOMBRE: usize = 60;
+const LIMIT_PCT: usize = 4;
+const LIMIT_DIAS: usize = 40;
+/// Horas iniciales de los relojes (desde, hasta).
+const CLOCK_DEFAULTS: [(u16, u16); ids::CLOCKS] = [(8, 0), (20, 0)];
 /// Título de la ventana de ajustes.
 const SETTINGS_TITLE: PCWSTR = w!("BrilloTray — Ajustes");
 /// `WM_SIZE`: la ventana quedó minimizada.
@@ -110,9 +108,12 @@ pub(super) struct PanelState {
     sliders: Vec<HWND>,
     pct_labels: Vec<HWND>,
     /// Casilla "Mover juntos".
+    /// (Nulo en la ventana de ajustes, que no lo tiene.)
     check: HWND,
     brush: HBRUSH,
     font: Option<HFONT>,
+    /// Fuente grande de los dígitos de los relojes (solo ajustes).
+    big_font: Option<HFONT>,
     /// Sección "Automatización" (T13).
     pub(super) auto: Option<AutoPanel>,
     /// Formulario "Nueva regla" (T15, solo en la ventana de ajustes).
@@ -121,10 +122,27 @@ pub(super) struct PanelState {
 
 /// Controles del formulario "Nueva regla".
 struct FormCtl {
-    /// Un cuadro de texto por campo (nombre, desde, hasta, brillo, fuera, días).
-    edits: Vec<HWND>,
+    nombre: HWND,
+    brillo: HWND,
+    fuera: HWND,
+    dias: HWND,
+    /// Relojes "desde" y "hasta".
+    clocks: [ClockCtl; ids::CLOCKS],
     /// Etiqueta de error/éxito.
     message: HWND,
+}
+
+/// Un reloj digital HH:MM (T17): su hora y los controles que la muestran.
+struct ClockCtl {
+    time: ClockTime,
+    /// Dígitos de la hora y del minuto (texto grande).
+    hour_h: HWND,
+    minute_h: HWND,
+    /// Cuadros que aparecen con doble clic para escribir.
+    hour_edit: HWND,
+    minute_edit: HWND,
+    /// Parte que se está escribiendo (`CLK_HOUR` o `CLK_MIN`), si hay.
+    editing: Option<usize>,
 }
 
 /// Las ventanas abiertas (panel y/o ajustes), para aplicar un cambio a ambas.
@@ -156,12 +174,17 @@ fn by_hwnd<'a>(
 struct RuleCtl {
     name: String,
     check: HWND,
+    /// Botón "Eliminar" (nulo en el panel emergente).
+    delete: HWND,
     detail: HWND,
     enabled: bool,
 }
 
 /// Controles y estado de la sección "Automatización".
 pub(super) struct AutoPanel {
+    /// `true` si muestra estado del motor y cuenta regresiva (panel emergente);
+    /// la ventana de ajustes solo lista reglas y no tiene timer.
+    live: bool,
     cfg: AutoConfig,
     status: EngineStatus,
     /// Respuesta pendiente de `IpcRequest::Status` (no se espera bloqueando).
@@ -239,8 +262,18 @@ const WM_USER: u32 = 0x0400;
 const SS_LEFT: u32 = 0x0000;
 const SS_RIGHT: u32 = 0x0002;
 const SS_NOPREFIX: u32 = 0x0080;
+const SS_CENTER: u32 = 0x0001;
+const SS_NOTIFY: u32 = 0x0100;
+const SS_CENTERIMAGE: u32 = 0x0200;
 const ES_AUTOHSCROLL: u32 = 0x0080;
+const ES_CENTER: u32 = 0x0001;
+const ES_NUMBER: u32 = 0x2000;
 const EM_SETLIMITTEXT: u32 = 0x00C5;
+const EM_SETSEL: u32 = 0x00B1;
+/// Doble clic en un STATIC con `SS_NOTIFY`.
+const STN_DBLCLK: u32 = 1;
+/// Un cuadro de texto perdió el foco.
+const EN_KILLFOCUS: u32 = 0x0200;
 const TBM_GETPOS: u32 = WM_USER;
 const TBM_SETPOS: u32 = WM_USER + 5;
 const TBM_SETRANGE: u32 = WM_USER + 6;
@@ -308,8 +341,9 @@ fn monitor_geometry(anchor: (i32, i32)) -> (u32, LRect, LRect) {
     }
 }
 
-/// Fuente del sistema (la de los cuadros de diálogo) al DPI dado.
-fn system_font(dpi: u32) -> Option<HFONT> {
+/// Fuente del sistema (la de los cuadros de diálogo) al DPI dado; con
+/// `big` es el doble de alta y en negrita (dígitos del reloj).
+fn system_font(dpi: u32, big: bool) -> Option<HFONT> {
     let mut ncm = NONCLIENTMETRICSW {
         cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
         ..Default::default()
@@ -324,7 +358,12 @@ fn system_font(dpi: u32) -> Option<HFONT> {
             dpi,
         )
         .ok()?;
-        let f = CreateFontIndirectW(&ncm.lfMessageFont);
+        let mut lf = ncm.lfMessageFont;
+        if big {
+            lf.lfHeight = lf.lfHeight.saturating_mul(2);
+            lf.lfWeight = 700;
+        }
+        let f = CreateFontIndirectW(&lf);
         if f.is_invalid() {
             None
         } else {
@@ -370,15 +409,23 @@ fn register_class(kind: Kind) {
 }
 
 /// Crea la ventana `kind` con todos sus controles (sin mostrarla) y deja
-/// registrado su `PaintInfo`. Es el único sitio que construye el contenido:
-/// el panel emergente y la ventana de ajustes lo comparten (T14).
+/// registrado su `PaintInfo`. Es el único sitio que construye el contenido.
+///
+/// * `Popup`: monitores, "Mover juntos", sección Automatización y "Ajustes".
+/// * `Settings` (T17): SOLO automatizaciones — lista de reglas con su botón
+///   "Eliminar" y el formulario "Nueva regla" con relojes digitales.
 ///
 /// `anchor` es el punto de pantalla que decide monitor y DPI; para el panel
 /// además fija la posición junto al icono.
 fn build_window(kind: Kind, anchor: (i32, i32)) -> Option<PanelState> {
     let monitors = tray::monitors_snapshot();
     let (host, link_all) = with_state(|s| (s.hwnd, s.link_all))?;
-    let model = PanelModel::from_monitors(&monitors, link_all);
+    // La ventana de ajustes no lleva monitores: modelo vacío.
+    let model = if kind == Kind::Popup {
+        PanelModel::from_monitors(&monitors, link_all)
+    } else {
+        PanelModel::from_monitors(&[], link_all)
+    };
     let theme = system_theme();
     let palette = Palette::for_theme(theme);
     let (dpi, monitor, work) = monitor_geometry(anchor);
@@ -387,17 +434,30 @@ fn build_window(kind: Kind, anchor: (i32, i32)) -> Option<PanelState> {
     let buttons = profile_buttons(&profile_names);
     let rule_rows = auto_cfg.rule_rows();
     let rules_shown = rule_rows.len().min(MAX_RULES_SHOWN);
-    let layout = panel_layout_form(
-        model.rows.len(),
-        dpi,
-        Some(AutoSpec {
-            profiles: buttons.len(),
-            rules: rules_shown,
-            rules_hidden: rule_rows.len() - rules_shown,
-        }),
-        kind == Kind::Popup,
-        kind == Kind::Settings,
-    );
+    let rules_hidden = rule_rows.len() - rules_shown;
+    let popup_layout = (kind == Kind::Popup).then(|| {
+        panel_layout_full(
+            model.rows.len(),
+            dpi,
+            Some(AutoSpec {
+                profiles: buttons.len(),
+                rules: rules_shown,
+                rules_hidden,
+            }),
+            true,
+        )
+    });
+    let settings_lay =
+        (kind == Kind::Settings).then(|| settings_layout(dpi, rules_shown, rules_hidden));
+    let (width, height) = match (&popup_layout, &settings_lay) {
+        (Some(l), _) => (l.width, l.height),
+        (_, Some(l)) => (l.width, l.height),
+        _ => return None,
+    };
+    let mut times = Vec::with_capacity(ids::CLOCKS);
+    for (h, m) in CLOCK_DEFAULTS {
+        times.push(ClockTime::new(h, m)?);
+    }
 
     register_class(kind);
     // SAFETY: todas las ventanas hijas se crean sobre `hwnd` y mueren con él;
@@ -409,7 +469,7 @@ fn build_window(kind: Kind, anchor: (i32, i32)) -> Option<PanelState> {
         let hwnd = match kind {
             Kind::Popup => {
                 let pos = place_panel(
-                    (layout.width, layout.height),
+                    (width, height),
                     anchor,
                     detect_edge(monitor, work),
                     work,
@@ -422,8 +482,8 @@ fn build_window(kind: Kind, anchor: (i32, i32)) -> Option<PanelState> {
                     WS_POPUP | WS_CLIPCHILDREN,
                     pos.0,
                     pos.1,
-                    layout.width,
-                    layout.height,
+                    width,
+                    height,
                     Some(host),
                     None,
                     Some(hinst),
@@ -437,8 +497,8 @@ fn build_window(kind: Kind, anchor: (i32, i32)) -> Option<PanelState> {
                 let mut frame = RECT {
                     left: 0,
                     top: 0,
-                    right: layout.width,
-                    bottom: layout.height,
+                    right: width,
+                    bottom: height,
                 };
                 let _ = AdjustWindowRectExForDpi(&mut frame, style, false, WINDOW_EX_STYLE(0), dpi);
                 let (ww, wh) = (frame.right - frame.left, frame.bottom - frame.top);
@@ -463,11 +523,15 @@ fn build_window(kind: Kind, anchor: (i32, i32)) -> Option<PanelState> {
             }
         };
 
-        let font = system_font(dpi);
+        let font = system_font(dpi, false);
+        let big_font = (kind == Kind::Settings)
+            .then(|| system_font(dpi, true))
+            .flatten();
         let font_wparam = WPARAM(
             font.map(|f| f.0 as usize)
                 .unwrap_or_else(|| GetStockObject(DEFAULT_GUI_FONT).0 as usize),
         );
+        let big_wparam = WPARAM(big_font.map_or(font_wparam.0, |f| f.0 as usize));
         let dark = theme == Theme::Dark;
         let child =
             |class: PCWSTR, text: &str, style: WINDOW_STYLE, r: &LRect, id: usize| -> HWND {
@@ -490,238 +554,332 @@ fn build_window(kind: Kind, anchor: (i32, i32)) -> Option<PanelState> {
                 send_msg(h, WM_SETFONT, font_wparam, LPARAM(1));
                 h
             };
-
-        let mut sliders = Vec::new();
-        let mut pct_labels = Vec::new();
-        let mut disabled_hwnds = Vec::new();
-        if model.rows.is_empty() {
-            let r = &layout.rows[0];
-            let area = LRect {
-                right: r.percent.right,
-                ..r.label
-            };
-            let h = child(
-                w!("STATIC"),
-                "No se detectaron monitores",
-                WINDOW_STYLE(SS_LEFT | SS_NOPREFIX),
-                &area,
-                0,
-            );
-            disabled_hwnds.push(h.0 as isize);
-        }
-        for (i, row) in model.rows.iter().enumerate() {
-            let r = &layout.rows[i];
-            let name = child(
-                w!("STATIC"),
-                &row.label,
-                WINDOW_STYLE(SS_LEFT | SS_NOPREFIX),
-                &r.label,
-                0,
-            );
-            let pct = child(
-                w!("STATIC"),
-                &row.percent_text(),
-                WINDOW_STYLE(SS_RIGHT | SS_NOPREFIX),
-                &r.percent,
-                0,
-            );
-            let slider = child(
-                TRACKBAR_CLASS,
-                "",
-                WINDOW_STYLE(TBS_HORZ | TBS_NOTICKS) | WS_TABSTOP,
-                &r.slider,
-                ID_SLIDER_BASE + i,
-            );
-            send_msg(slider, TBM_SETRANGE, WPARAM(1), LPARAM(100 << 16));
-            send_msg(slider, TBM_SETPOS, WPARAM(1), LPARAM(row.percent as isize));
-            if !row.enabled {
-                let _ = EnableWindow(slider, false);
-                disabled_hwnds.push(name.0 as isize);
-                disabled_hwnds.push(pct.0 as isize);
-            }
-            if dark {
-                let _ = SetWindowTheme(slider, w!("DarkMode_Explorer"), PCWSTR::null());
-            }
-            sliders.push(slider);
-            pct_labels.push(pct);
-        }
-        let check = child(
-            w!("BUTTON"),
-            "Mover juntos",
-            WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
-            &layout.check,
-            ID_CHECK,
-        );
-        set_check(check, model.link_all);
-        if dark {
-            let _ = SetWindowTheme(check, w!("DarkMode_Explorer"), PCWSTR::null());
-        }
-
-        // Sección "Automatización" (T13).
         let to_rect = |r: &LRect| RECT {
             left: r.left,
             top: r.top,
             right: r.right,
             bottom: r.bottom,
         };
+        let label = |text: &str, r: &LRect| {
+            child(
+                w!("STATIC"),
+                text,
+                WINDOW_STYLE(SS_LEFT | SS_NOPREFIX),
+                r,
+                0,
+            )
+        };
+        let push = WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP;
+        let check_style = WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP;
+
+        let mut sliders = Vec::new();
+        let mut pct_labels = Vec::new();
+        let mut disabled_hwnds = Vec::new();
         let mut separators = Vec::new();
+        let mut themed = Vec::new();
+        let mut check = HWND::default();
         let mut auto_panel = None;
-        if let Some(a) = &layout.auto {
-            separators.push(to_rect(&a.separator));
-            let label = |text: &str, r: &LRect| {
-                child(
+        let mut form_ctl = None;
+
+        // ── Panel emergente: monitores, "Mover juntos", Automatización, "Ajustes".
+        if let Some(layout) = &popup_layout {
+            if model.rows.is_empty() {
+                let r = &layout.rows[0];
+                let area = LRect {
+                    right: r.percent.right,
+                    ..r.label
+                };
+                let h = label("No se detectaron monitores", &area);
+                disabled_hwnds.push(h.0 as isize);
+            }
+            for (i, row) in model.rows.iter().enumerate() {
+                let r = &layout.rows[i];
+                let name = label(&row.label, &r.label);
+                let pct = child(
                     w!("STATIC"),
-                    text,
-                    WINDOW_STYLE(SS_LEFT | SS_NOPREFIX),
-                    r,
+                    &row.percent_text(),
+                    WINDOW_STYLE(SS_RIGHT | SS_NOPREFIX),
+                    &r.percent,
                     0,
-                )
-            };
-            label("Automatización", &a.title);
-            let (status, pending) = initial_status();
-            let view = build_view(&auto_cfg, status, Local::now());
-            let status_h = label(&view.status, &a.status);
-            let current_h = label(&view.current, &a.current);
-            let next_h = label(&view.next, &a.next);
-            let push = WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP;
-            let pause_h = child(w!("BUTTON"), view.pause_label, push, &a.pause, ID_PAUSE);
-            let apply_h = child(w!("BUTTON"), "Aplicar ahora", push, &a.apply, ID_APPLY);
-            let mut themed = vec![pause_h, apply_h];
-            if let Some(cap) = &a.profiles_caption {
-                label("Perfiles", cap);
+                );
+                let slider = child(
+                    TRACKBAR_CLASS,
+                    "",
+                    WINDOW_STYLE(TBS_HORZ | TBS_NOTICKS) | WS_TABSTOP,
+                    &r.slider,
+                    ids::SLIDER_BASE + i,
+                );
+                send_msg(slider, TBM_SETRANGE, WPARAM(1), LPARAM(100 << 16));
+                send_msg(slider, TBM_SETPOS, WPARAM(1), LPARAM(row.percent as isize));
+                if !row.enabled {
+                    let _ = EnableWindow(slider, false);
+                    disabled_hwnds.push(name.0 as isize);
+                    disabled_hwnds.push(pct.0 as isize);
+                }
+                if dark {
+                    let _ = SetWindowTheme(slider, w!("DarkMode_Explorer"), PCWSTR::null());
+                }
+                sliders.push(slider);
+                pct_labels.push(pct);
             }
-            for (b, r) in buttons.iter().zip(&a.profiles) {
-                themed.push(child(
-                    w!("BUTTON"),
-                    &b.label.replace('&', "&&"),
-                    push,
-                    r,
-                    ID_PROFILE_BASE + b.index,
-                ));
+            check = child(
+                w!("BUTTON"),
+                "Mover juntos",
+                check_style,
+                &layout.check,
+                ids::CHECK,
+            );
+            set_check(check, model.link_all);
+            themed.push(check);
+
+            // Sección "Automatización" (T13).
+            if let Some(a) = &layout.auto {
+                separators.push(to_rect(&a.separator));
+                label("Automatización", &a.title);
+                let (status, pending) = initial_status();
+                let view = build_view(&auto_cfg, status, Local::now());
+                let status_h = label(&view.status, &a.status);
+                let current_h = label(&view.current, &a.current);
+                let next_h = label(&view.next, &a.next);
+                let pause_h = child(w!("BUTTON"), view.pause_label, push, &a.pause, ids::PAUSE);
+                let apply_h = child(w!("BUTTON"), "Aplicar ahora", push, &a.apply, ids::APPLY);
+                themed.extend([pause_h, apply_h]);
+                if let Some(cap) = &a.profiles_caption {
+                    label("Perfiles", cap);
+                }
+                for (b, r) in buttons.iter().zip(&a.profiles) {
+                    themed.push(child(
+                        w!("BUTTON"),
+                        &b.label.replace('&', "&&"),
+                        push,
+                        r,
+                        ids::PROFILE_BASE + b.index,
+                    ));
+                }
+                if let Some(cap) = &a.rules_caption {
+                    label("Reglas", cap);
+                }
+                let mut rules = Vec::new();
+                for (i, (row, r)) in rule_rows.iter().zip(&a.rules).enumerate() {
+                    let check = child(
+                        w!("BUTTON"),
+                        &row.name.replace('&', "&&"),
+                        check_style,
+                        &r.check,
+                        ids::RULE_BASE + i,
+                    );
+                    set_check(check, row.enabled);
+                    let detail = label(&row.detail(), &r.detail);
+                    if !row.enabled {
+                        disabled_hwnds.push(detail.0 as isize);
+                    }
+                    themed.push(check);
+                    rules.push(RuleCtl {
+                        name: row.name.clone(),
+                        check,
+                        delete: HWND::default(),
+                        detail,
+                        enabled: row.enabled,
+                    });
+                }
+                if let Some(more) = &a.more {
+                    let h = label(
+                        &format!("+{rules_hidden} reglas más (en config.toml)"),
+                        more,
+                    );
+                    disabled_hwnds.push(h.0 as isize);
+                }
+                auto_panel = Some(AutoPanel {
+                    live: true,
+                    cfg: auto_cfg.clone(),
+                    status,
+                    pending,
+                    shown: [
+                        view.status,
+                        view.current,
+                        view.next,
+                        view.pause_label.to_string(),
+                    ],
+                    status_h,
+                    current_h,
+                    next_h,
+                    pause_h,
+                    rules,
+                });
             }
-            if let Some(cap) = &a.rules_caption {
-                label("Reglas", cap);
+
+            // Botón "Ajustes" al pie del panel emergente (T14).
+            if let Some(r) = &layout.settings {
+                themed.push(child(w!("BUTTON"), "Ajustes", push, r, ids::SETTINGS));
+            }
+        }
+
+        // ── Ventana de ajustes (T17): lista de reglas + "Eliminar" + formulario.
+        if let Some(sl) = &settings_lay {
+            label("Automatizaciones", &sl.title);
+            if let Some(r) = &sl.empty {
+                let h = label("No hay automatizaciones", r);
+                disabled_hwnds.push(h.0 as isize);
             }
             let mut rules = Vec::new();
-            for (i, (row, r)) in rule_rows.iter().zip(&a.rules).enumerate() {
+            for (i, (row, r)) in rule_rows.iter().zip(&sl.rules).enumerate() {
                 let check = child(
                     w!("BUTTON"),
                     &row.name.replace('&', "&&"),
-                    WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
+                    check_style,
                     &r.check,
-                    ID_RULE_BASE + i,
+                    ids::RULE_BASE + i,
                 );
                 set_check(check, row.enabled);
-                let detail = child(
-                    w!("STATIC"),
-                    &row.detail(),
-                    WINDOW_STYLE(SS_LEFT | SS_NOPREFIX),
-                    &r.detail,
-                    0,
+                let delete = child(
+                    w!("BUTTON"),
+                    "Eliminar",
+                    push,
+                    &r.delete,
+                    ids::DELETE_BASE + i,
                 );
+                let detail = label(&row.detail(), &r.detail);
                 if !row.enabled {
                     disabled_hwnds.push(detail.0 as isize);
                 }
-                themed.push(check);
+                themed.extend([check, delete]);
                 rules.push(RuleCtl {
                     name: row.name.clone(),
                     check,
+                    delete,
                     detail,
                     enabled: row.enabled,
                 });
             }
-            if let Some(more) = &a.more {
-                let hidden = rule_rows.len() - rules_shown;
-                let h = label(&format!("+{hidden} reglas más (en config.toml)"), more);
+            if let Some(more) = &sl.more {
+                let h = label(
+                    &format!("+{rules_hidden} reglas más (en config.toml)"),
+                    more,
+                );
                 disabled_hwnds.push(h.0 as isize);
             }
-            if dark {
-                for h in themed {
-                    let _ = SetWindowTheme(h, w!("DarkMode_Explorer"), PCWSTR::null());
+
+            // Formulario "Nueva regla": se crea al final para que el orden de
+            // tabulación quede después de la lista.
+            let f = &sl.form;
+            separators.push(to_rect(&f.separator));
+            label("Nueva regla", &f.title);
+            let field = |text: &str, fr: &FieldRects, limit: usize, initial: &str, id: usize| {
+                label(text, &fr.label);
+                let e = child(
+                    w!("EDIT"),
+                    initial,
+                    WINDOW_STYLE(ES_AUTOHSCROLL) | WS_BORDER | WS_TABSTOP,
+                    &fr.edit,
+                    id,
+                );
+                send_msg(e, EM_SETLIMITTEXT, WPARAM(limit), LPARAM(0));
+                e
+            };
+            let nombre = field("Nombre", &f.nombre, LIMIT_NOMBRE, "", ids::FORM_NOMBRE);
+            let mut clock = |which: usize, text: &str, c: &ClockRects, time: ClockTime| {
+                label(text, &c.label);
+                let id = |part: usize| ids::clock_id(which, part);
+                let big = |h: HWND| {
+                    send_msg(h, WM_SETFONT, big_wparam, LPARAM(1));
+                    h
+                };
+                for (glyph, r, part) in [
+                    ("\u{25B2}", &c.hour_up, ids::CLK_HOUR_UP),
+                    ("\u{25BC}", &c.hour_down, ids::CLK_HOUR_DOWN),
+                    ("\u{25B2}", &c.minute_up, ids::CLK_MIN_UP),
+                    ("\u{25BC}", &c.minute_down, ids::CLK_MIN_DOWN),
+                ] {
+                    themed.push(child(w!("BUTTON"), glyph, push, r, id(part)));
                 }
-            }
+                let digit_style =
+                    WINDOW_STYLE(SS_CENTER | SS_CENTERIMAGE | SS_NOTIFY | SS_NOPREFIX) | WS_BORDER;
+                let hour_h = big(child(
+                    w!("STATIC"),
+                    &time.hour_text(),
+                    digit_style,
+                    &c.hour,
+                    id(ids::CLK_HOUR),
+                ));
+                big(child(
+                    w!("STATIC"),
+                    ":",
+                    WINDOW_STYLE(SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX),
+                    &c.colon,
+                    0,
+                ));
+                let minute_h = big(child(
+                    w!("STATIC"),
+                    &time.minute_text(),
+                    digit_style,
+                    &c.minute,
+                    id(ids::CLK_MIN),
+                ));
+                // Cuadros para escribir (doble clic): ocultos hasta entonces.
+                let edit_style =
+                    WINDOW_STYLE(ES_CENTER | ES_NUMBER | ES_AUTOHSCROLL) | WS_BORDER | WS_TABSTOP;
+                let editor = |r: &LRect, part: usize| {
+                    let e = big(child(w!("EDIT"), "", edit_style, r, id(part)));
+                    send_msg(e, EM_SETLIMITTEXT, WPARAM(2), LPARAM(0));
+                    let _ = ShowWindow(e, SW_HIDE);
+                    e
+                };
+                let hour_edit = editor(&c.hour, ids::CLK_HOUR_EDIT);
+                let minute_edit = editor(&c.minute, ids::CLK_MIN_EDIT);
+                ClockCtl {
+                    time,
+                    hour_h,
+                    minute_h,
+                    hour_edit,
+                    minute_edit,
+                    editing: None,
+                }
+            };
+            let desde = clock(0, "Desde", &f.desde, times[0]);
+            let hasta = clock(1, "Hasta", &f.hasta, times[1]);
+            let brillo = field("Brillo %", &f.brillo, LIMIT_PCT, "", ids::FORM_BRILLO);
+            let fuera = field("Fuera %", &f.fuera, LIMIT_PCT, "", ids::FORM_FUERA);
+            let dias = field(
+                "Días",
+                &f.dias,
+                LIMIT_DIAS,
+                FORM_DEFAULT_DAYS,
+                ids::FORM_DIAS,
+            );
+            themed.push(child(
+                w!("BUTTON"),
+                "Crear",
+                push,
+                &f.create,
+                ids::FORM_CREATE,
+            ));
+            let message = label("", &f.message);
+            form_ctl = Some(FormCtl {
+                nombre,
+                brillo,
+                fuera,
+                dias,
+                clocks: [desde, hasta],
+                message,
+            });
             auto_panel = Some(AutoPanel {
-                cfg: auto_cfg,
-                status,
-                pending,
-                shown: [
-                    view.status,
-                    view.current,
-                    view.next,
-                    view.pause_label.to_string(),
-                ],
-                status_h,
-                current_h,
-                next_h,
-                pause_h,
+                live: false,
+                cfg: auto_cfg.clone(),
+                status: EngineStatus::default(),
+                pending: None,
+                shown: Default::default(),
+                status_h: HWND::default(),
+                current_h: HWND::default(),
+                next_h: HWND::default(),
+                pause_h: HWND::default(),
                 rules,
             });
         }
 
-        // Botón "Ajustes" al pie del panel emergente (T14).
-        if let Some(r) = &layout.settings {
-            let push = WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP;
-            let h = child(w!("BUTTON"), "Ajustes", push, r, ID_SETTINGS);
-            if dark {
+        if dark {
+            for h in themed {
                 let _ = SetWindowTheme(h, w!("DarkMode_Explorer"), PCWSTR::null());
             }
-        }
-
-        // Formulario "Nueva regla" (T15): solo en la ventana de ajustes. Se crea
-        // al final para que el orden de tabulación quede después de lo demás.
-        let mut form_ctl = None;
-        if let Some(f) = &layout.form {
-            separators.push(to_rect(&f.separator));
-            child(
-                w!("STATIC"),
-                "Nueva regla",
-                WINDOW_STYLE(SS_LEFT | SS_NOPREFIX),
-                &f.title,
-                0,
-            );
-            let mut edits = Vec::new();
-            for (i, ((fld, text), limit)) in f
-                .fields
-                .iter()
-                .zip(FORM_LABELS)
-                .zip(FORM_LIMITS)
-                .enumerate()
-            {
-                child(
-                    w!("STATIC"),
-                    text,
-                    WINDOW_STYLE(SS_LEFT | SS_NOPREFIX),
-                    &fld.label,
-                    0,
-                );
-                let initial = if i == FORM_FIELDS - 1 {
-                    FORM_DEFAULT_DAYS
-                } else {
-                    ""
-                };
-                let edit = child(
-                    w!("EDIT"),
-                    initial,
-                    WINDOW_STYLE(ES_AUTOHSCROLL) | WS_BORDER | WS_TABSTOP,
-                    &fld.edit,
-                    ID_FORM_BASE + i,
-                );
-                send_msg(edit, EM_SETLIMITTEXT, WPARAM(limit), LPARAM(0));
-                edits.push(edit);
-            }
-            let push = WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP;
-            let create = child(w!("BUTTON"), "Crear", push, &f.create, ID_FORM_CREATE);
-            if dark {
-                let _ = SetWindowTheme(create, w!("DarkMode_Explorer"), PCWSTR::null());
-            }
-            let message = child(
-                w!("STATIC"),
-                "",
-                WINDOW_STYLE(SS_LEFT | SS_NOPREFIX),
-                &f.message,
-                0,
-            );
-            form_ctl = Some(FormCtl { edits, message });
         }
 
         let brush = CreateSolidBrush(COLORREF(palette.background.colorref()));
@@ -753,6 +911,7 @@ fn build_window(kind: Kind, anchor: (i32, i32)) -> Option<PanelState> {
             check,
             brush,
             font,
+            big_font,
             auto: auto_panel,
             form: form_ctl,
         })
@@ -768,7 +927,7 @@ fn destroy_state(p: PanelState) {
         let _ = KillTimer(Some(p.hwnd), TIMER_AUTO);
         let _ = DestroyWindow(p.hwnd);
         let _ = DeleteObject(HGDIOBJ(p.brush.0));
-        if let Some(f) = p.font {
+        for f in [p.font, p.big_font].into_iter().flatten() {
             let _ = DeleteObject(HGDIOBJ(f.0));
         }
     }
@@ -810,8 +969,9 @@ pub(super) fn open(anchor: (i32, i32)) {
     // SAFETY: `hwnd` y los controles son de esta ventana, viva y de este hilo.
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
-        if has_auto {
-            SetTimer(Some(hwnd), TIMER_AUTO, AUTO_TICK_MS, None);
+        // Cuenta regresiva: 1 vez por segundo y solo mientras el panel está visible.
+        if let Some(ms) = repaint_interval(has_auto, true) {
+            SetTimer(Some(hwnd), TIMER_AUTO, ms, None);
         }
         let _ = SetForegroundWindow(hwnd);
         if let Some(h) = first_enabled {
@@ -843,16 +1003,14 @@ pub(super) fn close() {
     }
 }
 
-/// ¿La ventana de ajustes oculta quedó desfasada (otro número de monitores o
-/// reglas/perfiles distintos)? Entonces se reconstruye al volver a abrirla.
+/// ¿La ventana de ajustes oculta quedó desfasada (reglas o perfiles
+/// distintos)? Entonces se reconstruye al volver a abrirla.
 fn settings_is_stale() -> bool {
-    let monitors = tray::monitors_snapshot();
     with_state(|s| {
         let fresh = s.handle.auto_config().layout_key();
-        s.settings.as_ref().is_none_or(|p| {
-            p.model.rows.len() != monitors.len()
-                || p.auto.as_ref().is_some_and(|a| a.cfg.layout_key() != fresh)
-        })
+        s.settings
+            .as_ref()
+            .is_none_or(|p| p.auto.as_ref().is_some_and(|a| a.cfg.layout_key() != fresh))
     })
     .unwrap_or(false)
 }
@@ -886,13 +1044,11 @@ pub(super) fn open_settings() {
             }
         }
     }
-    let Some((hwnd, has_auto)) =
-        with_state(|s| s.settings.as_ref().map(|p| (p.hwnd, p.auto.is_some()))).flatten()
-    else {
+    let Some(hwnd) = with_state(|s| s.settings.as_ref().map(|p| p.hwnd)).flatten() else {
         return;
     };
-    // Puesta al día con lo que cambió mientras estaba oculta.
-    refresh_open_panel();
+    // Puesta al día con lo que cambió mientras estaba oculta (una sola vez;
+    // la ventana de ajustes no tiene timer: en reposo no repinta nada).
     on_auto_tick(hwnd);
     // SAFETY: `hwnd` es la ventana de ajustes, viva y de este hilo.
     unsafe {
@@ -904,9 +1060,6 @@ pub(super) fn open_settings() {
                 SW_SHOW
             },
         );
-        if has_auto {
-            SetTimer(Some(hwnd), TIMER_AUTO, AUTO_TICK_MS, None);
-        }
         let _ = SetForegroundWindow(hwnd);
     }
 }
@@ -954,21 +1107,21 @@ pub(super) fn destroy_settings() {
     }
 }
 
-/// Actualiza porcentajes de las ventanas abiertas (panel y ajustes, aunque
-/// esté oculta) tras un cambio externo (reglas, CLI). No hace nada mientras
-/// el usuario arrastra un slider.
+/// Actualiza los porcentajes del panel abierto tras un cambio externo
+/// (reglas, CLI). No hace nada mientras el usuario arrastra un slider.
 pub(super) fn refresh_open_panel() {
     // SAFETY: GetCapture no tiene precondiciones.
     if unsafe { !GetCapture().is_invalid() } {
         return;
     }
-    if with_state(|s| s.panel.is_none() && s.settings.is_none()).unwrap_or(true) {
+    if with_state(|s| s.panel.is_none()).unwrap_or(true) {
         return;
     }
     let monitors = tray::monitors_snapshot();
     let updates = with_state(|s| {
         let mut out = Vec::new();
-        for p in states(&mut s.panel, &mut s.settings) {
+        // Los sliders solo existen en el panel emergente.
+        for p in s.panel.iter_mut() {
             if monitors.len() != p.model.rows.len() {
                 continue;
             }
@@ -1006,15 +1159,7 @@ struct SliderUpdate {
 fn on_slider(slider: HWND, pos: u8, ended: bool) {
     let update = with_state(|s| {
         let now = Instant::now();
-        let owns = |o: &Option<PanelState>| o.as_ref().is_some_and(|p| p.sliders.contains(&slider));
-        let (src, other) = if owns(&s.panel) {
-            (&mut s.panel, &mut s.settings)
-        } else if owns(&s.settings) {
-            (&mut s.settings, &mut s.panel)
-        } else {
-            return None;
-        };
-        let p = src.as_mut()?;
+        let p = s.panel.as_mut()?;
         let row = p.sliders.iter().position(|h| *h == slider)?;
         let affected = p.model.set_percent(row, pos);
         let mut changes: Vec<(usize, u8)> = Vec::new();
@@ -1042,14 +1187,6 @@ fn on_slider(slider: HWND, pos: u8, ended: bool) {
             .next_deadline(now)
             .map(|d| (d.as_millis() as u32).max(1));
         let panel = p.hwnd;
-        // La otra ventana (si existe) refleja el mismo valor.
-        let snapshot = p.model.clone();
-        if let Some(o) = other.as_mut() {
-            for i in o.model.sync_from(&snapshot) {
-                texts.push((o.pct_labels[i], o.model.rows[i].percent_text()));
-                positions.push((o.sliders[i], o.model.rows[i].percent));
-            }
-        }
         Some(SliderUpdate {
             texts,
             positions,
@@ -1110,7 +1247,7 @@ fn on_check(check: HWND) {
         let mut others = Vec::new();
         for p in states(&mut s.panel, &mut s.settings) {
             p.model.link_all = checked;
-            if p.check != check {
+            if p.check != check && !p.check.is_invalid() {
                 others.push(p.check);
             }
         }
@@ -1148,7 +1285,7 @@ fn initial_status() -> (EngineStatus, Option<Receiver<IpcResponse>>) {
 fn refresh_auto_texts() {
     let updates = with_state(|s| {
         let mut out = Vec::new();
-        for a in autos(&mut s.panel, &mut s.settings) {
+        for a in autos(&mut s.panel, &mut s.settings).filter(|a| a.live) {
             let view = build_view(&a.cfg, a.status, Local::now());
             let new = [
                 view.status,
@@ -1201,11 +1338,14 @@ fn set_grey(h: HWND, grey: bool) {
 fn on_auto_tick(win: HWND) {
     let sync = with_state(|s| {
         let a = by_hwnd(&mut s.panel, &mut s.settings, win)?.auto.as_mut()?;
-        if let Some(st) = poll_status(a) {
-            s.paused = st.paused;
-        }
-        if a.pending.is_none() {
-            request_status(a, &s.events);
+        // Solo el panel emergente muestra el estado del motor.
+        if a.live {
+            if let Some(st) = poll_status(a) {
+                s.paused = st.paused;
+            }
+            if a.pending.is_none() {
+                request_status(a, &s.events);
+            }
         }
         let fresh = s.handle.auto_config();
         if fresh.layout_key() == a.cfg.layout_key() {
@@ -1239,7 +1379,7 @@ fn on_pause() {
         } else {
             Event::ResumeAuto
         });
-        for a in autos(&mut s.panel, &mut s.settings) {
+        for a in autos(&mut s.panel, &mut s.settings).filter(|a| a.live) {
             a.status.paused = paused;
             // Descarta una respuesta vieja y pide una nueva (el motor atiende en orden).
             request_status(a, &s.events);
@@ -1337,58 +1477,250 @@ fn set_form_message(text: &str) {
     }
 }
 
-/// Botón "Crear" (o Enter en un campo): agrega el intervalo a `config.toml`,
-/// recarga la config y reconstruye la ventana para listar la regla nueva.
-/// Un error se muestra tal cual en la etiqueta y no cambia nada.
+/// Tras escribir `config.toml` (crear o eliminar una regla): deja lista la
+/// lista de reglas, avisa al motor y pide reconstruir la ventana de ajustes
+/// con `message` de éxito. El motor recarga el archivo por su lado con
+/// `ConfigChanged`.
+fn config_written(path: &std::path::Path, cfg: &Config, message: String) {
+    let host = with_state(|s| {
+        s.handle.set_auto(cfg, Some(disabled_path(path)));
+        let _ = s.events.send(Event::ConfigChanged);
+        s.hwnd
+    });
+    REBUILD_MESSAGE.with(|m| {
+        if let Ok(mut m) = m.try_borrow_mut() {
+            *m = Some(message);
+        }
+    });
+    if let Some(host) = host {
+        // Reconstrucción diferida: la ventana no se destruye dentro de su
+        // propio WM_COMMAND.
+        // SAFETY: PostMessageW es segura; falla sin efecto si la ventana ya no existe.
+        unsafe {
+            let _ = PostMessageW(Some(host), WM_UI_REBUILD_SETTINGS, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Botón "Crear" (o Enter fuera de un reloj): agrega el intervalo a
+/// `config.toml`, recarga la config y reconstruye la ventana para listar la
+/// regla nueva. Un error se muestra tal cual en la etiqueta y no cambia nada.
 fn on_create_rule() {
-    let values = with_state(|s| {
+    let fields = with_state(|s| {
         let f = s.settings.as_ref()?.form.as_ref()?;
-        Some(f.edits.iter().map(|h| read_text(*h)).collect::<Vec<_>>())
+        let [desde, hasta] = &f.clocks;
+        Some((
+            [f.nombre, f.brillo, f.fuera, f.dias],
+            desde.time.text(),
+            hasta.time.text(),
+        ))
     })
     .flatten();
-    let Some(values) = values else { return };
-    let [nombre, desde, hasta, brillo, fuera, dias] = values.as_slice() else {
+    let Some((edits, desde, hasta)) = fields else {
         return;
     };
+    let [nombre, brillo, fuera, dias] = edits.map(read_text);
     let Some(path) = default_config_path() else {
         set_form_message("No se encontró la carpeta de configuración.");
         return;
     };
     let form = FormularioRegla {
-        nombre,
-        desde,
-        hasta,
-        brillo,
-        fuera,
-        dias,
+        nombre: &nombre,
+        desde: &desde,
+        hasta: &hasta,
+        brillo: &brillo,
+        fuera: &fuera,
+        dias: &dias,
     };
     match guardar_intervalo(&path, &form) {
-        Ok(cfg) => {
-            let host = with_state(|s| {
-                // Deja lista la lista de reglas antes de reconstruir; el motor
-                // recarga el archivo por su lado con `ConfigChanged`.
-                s.handle.set_auto(&cfg, Some(disabled_path(&path)));
-                let _ = s.events.send(Event::ConfigChanged);
-                s.hwnd
-            });
-            REBUILD_MESSAGE.with(|m| {
-                *m.borrow_mut() = Some(format!("Regla '{}' creada.", nombre.trim()));
-            });
-            if let Some(host) = host {
-                // Reconstrucción diferida: la ventana no se destruye dentro de
-                // su propio WM_COMMAND.
-                // SAFETY: PostMessageW es segura; falla sin efecto si la ventana ya no existe.
-                unsafe {
-                    let _ = PostMessageW(Some(host), WM_UI_REBUILD_SETTINGS, WPARAM(0), LPARAM(0));
-                }
-            }
-        }
+        Ok(cfg) => config_written(&path, &cfg, format!("Regla '{}' creada.", nombre.trim())),
         Err(e) => set_form_message(&e),
     }
 }
 
-/// Rehace la ventana de ajustes en el mismo sitio (tras crear una regla) para
-/// que la lista incluya la regla nueva, y muestra el mensaje de éxito.
+/// Botón "Eliminar" de la regla `index`: pide confirmación ("¿Eliminar la
+/// regla 'X'?  Sí / No", por defecto No) y, si se acepta, quita el bloque de
+/// `config.toml` (con respaldo `.bak`) y reconstruye la lista. Si falla, el
+/// error real (con la línea) queda en la etiqueta del formulario y el archivo
+/// no cambia.
+fn on_delete_rule(index: usize) {
+    let found = with_state(|s| {
+        let p = s.settings.as_ref()?;
+        let r = p.auto.as_ref()?.rules.get(index)?;
+        Some((p.hwnd, r.name.clone()))
+    })
+    .flatten();
+    let Some((win, name)) = found else { return };
+    let text = wide(&format!(
+        "¿Eliminar la regla '{name}'?\n\nSe guarda un respaldo en config.toml.bak."
+    ));
+    let caption = wide("BrilloTray — Eliminar regla");
+    // SAFETY: los búferes están terminados en NUL y viven durante la llamada;
+    // `win` es la ventana de ajustes y el estado no está prestado (el bucle
+    // modal puede despachar mensajes de esta misma ventana).
+    let answer = unsafe {
+        MessageBoxW(
+            Some(win),
+            PCWSTR(text.as_ptr()),
+            PCWSTR(caption.as_ptr()),
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+        )
+    };
+    if answer != IDYES {
+        return;
+    }
+    let Some(path) = default_config_path() else {
+        set_form_message("No se encontró la carpeta de configuración.");
+        return;
+    };
+    match borrar_regla(&path, &name) {
+        Ok(cfg) => config_written(&path, &cfg, format!("Regla '{name}' eliminada.")),
+        Err(e) => set_form_message(&format!("No se pudo eliminar '{name}': {e}")),
+    }
+}
+
+/// Aplica `f` al reloj `which` de la ventana de ajustes (si existe).
+fn with_clock<R>(which: usize, f: impl FnOnce(&mut ClockCtl) -> R) -> Option<R> {
+    with_state(|s| {
+        let c = s.settings.as_mut()?.form.as_mut()?.clocks.get_mut(which)?;
+        Some(f(c))
+    })
+    .flatten()
+}
+
+/// Notificación de un control del reloj `which`: flechas (clic), dígitos
+/// (doble clic para escribir) y cuadros de texto (perdieron el foco).
+fn on_clock_notify(which: usize, part: usize, code: u32) {
+    match part {
+        ids::CLK_HOUR_UP | ids::CLK_HOUR_DOWN | ids::CLK_MIN_UP | ids::CLK_MIN_DOWN
+            if code == BN_CLICKED =>
+        {
+            clock_step(which, part)
+        }
+        ids::CLK_HOUR | ids::CLK_MIN if code == STN_DBLCLK => clock_edit_begin(which, part),
+        ids::CLK_HOUR_EDIT | ids::CLK_MIN_EDIT if code == EN_KILLFOCUS => {
+            clock_edit_end(which, true)
+        }
+        _ => {}
+    }
+}
+
+/// Flechas ↑/↓: hora ±1, minuto ±5 (con envoltura 23:55 ↔ 00:00).
+fn clock_step(which: usize, part: usize) {
+    let shown = with_clock(which, |c| {
+        let old = c.time;
+        c.time = match part {
+            ids::CLK_HOUR_UP => old.hour_up(),
+            ids::CLK_HOUR_DOWN => old.hour_down(),
+            ids::CLK_MIN_UP => old.minute_up(),
+            _ => old.minute_down(),
+        };
+        (old, c.time, c.hour_h, c.minute_h)
+    });
+    if let Some((old, new, hour_h, minute_h)) = shown {
+        // Solo se reescribe lo que cambió.
+        if old.hour() != new.hour() {
+            set_text(hour_h, &new.hour_text());
+        }
+        if old.minute() != new.minute() {
+            set_text(minute_h, &new.minute_text());
+        }
+    }
+}
+
+/// Doble clic en un dígito: muestra el cuadro de texto encima, con foco y
+/// todo seleccionado.
+fn clock_edit_begin(which: usize, part: usize) {
+    // Si se estaba escribiendo otra parte, se confirma primero.
+    finish_any_edit(true);
+    let target = with_clock(which, |c| {
+        c.editing = Some(part);
+        if part == ids::CLK_HOUR {
+            (c.hour_h, c.hour_edit, c.time.hour_text())
+        } else {
+            (c.minute_h, c.minute_edit, c.time.minute_text())
+        }
+    });
+    let Some((digits, edit, text)) = target else {
+        return;
+    };
+    set_text(edit, &text);
+    // SAFETY: `digits` y `edit` son controles vivos de la ventana de ajustes.
+    unsafe {
+        let _ = ShowWindow(digits, SW_HIDE);
+        let _ = ShowWindow(edit, SW_SHOW);
+        let _ = SetFocus(Some(edit));
+        send_msg(edit, EM_SETSEL, WPARAM(0), LPARAM(-1));
+    }
+}
+
+/// Termina la escritura del reloj `which`: con `commit` toma lo escrito
+/// (se redondea a múltiplo de 5 en los minutos; si no es válido, se conserva
+/// la hora anterior) y vuelve a mostrar los dígitos grandes.
+fn clock_edit_end(which: usize, commit: bool) {
+    // `editing` pasa a `None` antes de ocultar el cuadro: el EN_KILLFOCUS que
+    // provoca ocultarlo ya no encuentra nada que terminar.
+    let state = with_clock(which, |c| {
+        let part = c.editing.take()?;
+        Some((
+            part,
+            c.hour_h,
+            c.minute_h,
+            c.hour_edit,
+            c.minute_edit,
+            c.time,
+        ))
+    })
+    .flatten();
+    let Some((part, hour_h, minute_h, hour_edit, minute_edit, time)) = state else {
+        return;
+    };
+    let hour = part == ids::CLK_HOUR;
+    let (digits, edit) = if hour {
+        (hour_h, hour_edit)
+    } else {
+        (minute_h, minute_edit)
+    };
+    let typed = read_text(edit);
+    let new = commit
+        .then(|| {
+            if hour {
+                time.with_hour_text(&typed)
+            } else {
+                time.with_minute_text(&typed)
+            }
+        })
+        .flatten()
+        .unwrap_or(time);
+    with_clock(which, |c| c.time = new);
+    // SAFETY: `digits` y `edit` son controles vivos de la ventana de ajustes.
+    unsafe {
+        let _ = ShowWindow(edit, SW_HIDE);
+        let _ = ShowWindow(digits, SW_SHOW);
+    }
+    set_text(hour_h, &new.hour_text());
+    set_text(minute_h, &new.minute_text());
+}
+
+/// Termina la escritura que esté en curso en cualquier reloj. `true` si había
+/// alguna (Enter/Esc la consumen en vez de crear la regla).
+fn finish_any_edit(commit: bool) -> bool {
+    let active = with_state(|s| {
+        let f = s.settings.as_ref()?.form.as_ref()?;
+        f.clocks.iter().position(|c| c.editing.is_some())
+    })
+    .flatten();
+    match active {
+        Some(which) => {
+            clock_edit_end(which, commit);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Rehace la ventana de ajustes en el mismo sitio (tras crear o eliminar una
+/// regla) para que la lista esté al día, y muestra el mensaje de éxito.
 pub(super) fn rebuild_settings() {
     let Some(old) = with_state(|s| {
         let mut p = s.settings.take()?;
@@ -1411,20 +1743,18 @@ pub(super) fn rebuild_settings() {
         return;
     };
     let hwnd = p.hwnd;
-    let has_auto = p.auto.is_some();
-    let first_edit = p.form.as_ref().and_then(|f| f.edits.first().copied());
+    let first_edit = p.form.as_ref().map(|f| f.nombre);
     with_state(|s| s.settings = Some(p));
-    if let Some(text) = REBUILD_MESSAGE.with(|m| m.borrow_mut().take()) {
+    if let Some(text) = REBUILD_MESSAGE.with(|m| m.try_borrow_mut().ok().and_then(|mut m| m.take()))
+    {
         set_form_message(&text);
     }
     // SAFETY: `hwnd` es la ventana recién creada, viva y de este hilo.
     unsafe {
         let _ = SetWindowPos(hwnd, None, r.left, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
         if visible {
+            // Sin timer: la ventana de ajustes no repinta sola.
             let _ = ShowWindow(hwnd, SW_SHOW);
-            if has_auto {
-                SetTimer(Some(hwnd), TIMER_AUTO, AUTO_TICK_MS, None);
-            }
             let _ = SetForegroundWindow(hwnd);
             if let Some(h) = first_edit {
                 let _ = SetFocus(Some(h));
@@ -1546,18 +1876,35 @@ fn window_proc(kind: Kind, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
-            if code == BN_CLICKED {
+            if let Some((which, part)) = ids::clock_part(id) {
+                on_clock_notify(which, part, code);
+            } else if code == BN_CLICKED {
                 match id {
-                    ID_CHECK => on_check(HWND(lparam.0 as *mut _)),
-                    ID_PAUSE => on_pause(),
-                    ID_APPLY => on_apply(),
-                    ID_SETTINGS => on_settings_button(),
-                    ID_FORM_CREATE | ID_OK => on_create_rule(),
-                    i if (ID_PROFILE_BASE..ID_PROFILE_BASE + MAX_PROFILES_SHOWN).contains(&i) => {
-                        on_profile(i - ID_PROFILE_BASE)
+                    ids::CHECK => on_check(HWND(lparam.0 as *mut _)),
+                    ids::PAUSE => on_pause(),
+                    ids::APPLY => on_apply(),
+                    ids::SETTINGS => on_settings_button(),
+                    ids::FORM_CREATE => on_create_rule(),
+                    // Enter: confirma la hora que se está escribiendo o, si no
+                    // hay ninguna, crea la regla. Esc: descarta lo escrito.
+                    ID_OK => {
+                        if !finish_any_edit(true) {
+                            on_create_rule();
+                        }
                     }
-                    i if (ID_RULE_BASE..ID_RULE_BASE + MAX_RULES_SHOWN).contains(&i) => {
-                        on_rule(i - ID_RULE_BASE, HWND(lparam.0 as *mut _))
+                    ID_CANCEL => {
+                        finish_any_edit(false);
+                    }
+                    i if (ids::PROFILE_BASE..ids::PROFILE_BASE + MAX_PROFILES_SHOWN)
+                        .contains(&i) =>
+                    {
+                        on_profile(i - ids::PROFILE_BASE)
+                    }
+                    i if (ids::RULE_BASE..ids::RULE_BASE + MAX_RULES_SHOWN).contains(&i) => {
+                        on_rule(i - ids::RULE_BASE, HWND(lparam.0 as *mut _))
+                    }
+                    i if (ids::DELETE_BASE..ids::DELETE_BASE + MAX_RULES_SHOWN).contains(&i) => {
+                        on_delete_rule(i - ids::DELETE_BASE)
                     }
                     _ => {}
                 }
