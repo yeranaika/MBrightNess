@@ -48,6 +48,8 @@ const WM_UI_QUIT: u32 = WM_APP + 4;
 const WM_UI_NOTIFY: u32 = WM_APP + 6;
 /// Lo envía el panel al perder el foco (cierre diferido, sin reentrada).
 pub(super) const WM_UI_CLOSE_PANEL: u32 = WM_APP + 5;
+/// Rehacer la ventana de ajustes tras crear una regla (T15).
+pub(super) const WM_UI_REBUILD_SETTINGS: u32 = WM_APP + 7;
 /// `NIN_KEYSELECT`: icono activado con el teclado (no está en el crate).
 const NIN_KEYSELECT: u32 = 0x401;
 const TRAY_UID: u32 = 1;
@@ -375,6 +377,10 @@ unsafe extern "system" fn host_proc(
             panel::close();
             LRESULT(0)
         }
+        WM_UI_REBUILD_SETTINGS => {
+            panel::rebuild_settings();
+            LRESULT(0)
+        }
         WM_UI_NOTIFY => {
             show_pending_notices();
             LRESULT(0)
@@ -478,6 +484,10 @@ pub(super) fn run(ctx: UiContext) -> Result<(), UiError> {
                 && with_state(|s| s.panel.is_some()).unwrap_or(false)
             {
                 panel::close();
+                continue;
+            }
+            // Tab/Enter en el formulario de la ventana de ajustes (T15).
+            if panel::settings_dialog_message(&msg) {
                 continue;
             }
             let _ = TranslateMessage(&msg);

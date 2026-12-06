@@ -16,8 +16,11 @@ use std::cell::RefCell;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+use brillo_core::config_write::{guardar_intervalo, FormularioRegla};
 use brillo_core::engine::Event;
+use brillo_core::glue::disabled_path;
 use brillo_core::ipc::{IpcRequest, IpcResponse};
+use brillo_core::paths::default_config_path;
 use chrono::Local;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -36,26 +39,27 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetCapture, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetParent, KillTimer,
-    LoadCursorW, PostMessageW, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowTextW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetParent, GetWindowRect,
+    GetWindowTextW, IsChild, IsDialogMessageW, IsWindowVisible, KillTimer, LoadCursorW,
+    PostMessageW, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW,
     ShowWindow, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_PUSHBUTTON, HMENU,
-    IDC_ARROW, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_RESTORE, SW_SHOW,
-    WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
-    WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_HSCROLL, WM_PAINT, WM_SETFONT, WM_SIZE, WM_TIMER,
-    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
-    WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+    IDC_ARROW, MSG, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_RESTORE, SW_SHOW, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE,
+    WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_HSCROLL,
+    WM_PAINT, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
 };
 
 use super::auto_state::{
     build_view, profile_buttons, AutoConfig, EngineStatus, MAX_PROFILES_SHOWN, MAX_RULES_SHOWN,
 };
 use super::layout::{
-    detect_edge, panel_layout_full, place_panel, AutoSpec, Rect as LRect, BASE_DPI,
+    detect_edge, panel_layout_form, place_panel, AutoSpec, Rect as LRect, BASE_DPI, FORM_FIELDS,
 };
 use super::model::PanelModel;
 use super::theme::{system_theme, Palette, Theme};
 use super::throttle::RowThrottles;
-use super::tray::{self, with_state, WM_UI_CLOSE_PANEL};
+use super::tray::{self, with_state, WM_UI_CLOSE_PANEL, WM_UI_REBUILD_SETTINGS};
 use super::window_state::{WinCmd, WinEvent};
 
 const TIMER_FLUSH: usize = 1;
@@ -72,6 +76,19 @@ const ID_SETTINGS: usize = 103;
 const ID_SLIDER_BASE: usize = 200;
 const ID_PROFILE_BASE: usize = 300;
 const ID_RULE_BASE: usize = 400;
+/// Cuadros de texto del formulario "Nueva regla" (T15): 500 + índice de campo.
+const ID_FORM_BASE: usize = 500;
+/// Botón "Crear" del formulario.
+const ID_FORM_CREATE: usize = 510;
+/// `IDOK`: Enter dentro de un cuadro de texto (lo envía `IsDialogMessageW`).
+const ID_OK: usize = 1;
+/// Etiquetas de los campos, en el orden de `FormRects::fields`.
+const FORM_LABELS: [&str; FORM_FIELDS] =
+    ["Nombre", "Desde", "Hasta", "Brillo %", "Fuera %", "Días"];
+/// Largo máximo de cada campo (en caracteres).
+const FORM_LIMITS: [usize; FORM_FIELDS] = [60, 5, 5, 4, 4, 40];
+/// Valor inicial del campo "Días".
+const FORM_DEFAULT_DAYS: &str = "todos";
 /// Título de la ventana de ajustes.
 const SETTINGS_TITLE: PCWSTR = w!("BrilloTray — Ajustes");
 /// `WM_SIZE`: la ventana quedó minimizada.
@@ -98,6 +115,16 @@ pub(super) struct PanelState {
     font: Option<HFONT>,
     /// Sección "Automatización" (T13).
     pub(super) auto: Option<AutoPanel>,
+    /// Formulario "Nueva regla" (T15, solo en la ventana de ajustes).
+    form: Option<FormCtl>,
+}
+
+/// Controles del formulario "Nueva regla".
+struct FormCtl {
+    /// Un cuadro de texto por campo (nombre, desde, hasta, brillo, fuera, días).
+    edits: Vec<HWND>,
+    /// Etiqueta de error/éxito.
+    message: HWND,
 }
 
 /// Las ventanas abiertas (panel y/o ajustes), para aplicar un cambio a ambas.
@@ -188,11 +215,13 @@ struct PaintInfo {
     frame: bool,
     disabled_hwnds: Vec<isize>,
     host: isize,
-    /// Línea sobre la sección "Automatización".
-    separator: Option<RECT>,
+    /// Líneas sobre las secciones "Automatización" y "Nueva regla".
+    separators: Vec<RECT>,
 }
 
 thread_local! {
+    /// Texto de éxito que la ventana de ajustes muestra al terminar de reconstruirse.
+    static REBUILD_MESSAGE: RefCell<Option<String>> = const { RefCell::new(None) };
     /// Un `PaintInfo` por ventana (clave: su `HWND`).
     static PAINT: RefCell<Vec<(isize, PaintInfo)>> = const { RefCell::new(Vec::new()) };
 }
@@ -210,6 +239,8 @@ const WM_USER: u32 = 0x0400;
 const SS_LEFT: u32 = 0x0000;
 const SS_RIGHT: u32 = 0x0002;
 const SS_NOPREFIX: u32 = 0x0080;
+const ES_AUTOHSCROLL: u32 = 0x0080;
+const EM_SETLIMITTEXT: u32 = 0x00C5;
 const TBM_GETPOS: u32 = WM_USER;
 const TBM_SETPOS: u32 = WM_USER + 5;
 const TBM_SETRANGE: u32 = WM_USER + 6;
@@ -356,7 +387,7 @@ fn build_window(kind: Kind, anchor: (i32, i32)) -> Option<PanelState> {
     let buttons = profile_buttons(&profile_names);
     let rule_rows = auto_cfg.rule_rows();
     let rules_shown = rule_rows.len().min(MAX_RULES_SHOWN);
-    let layout = panel_layout_full(
+    let layout = panel_layout_form(
         model.rows.len(),
         dpi,
         Some(AutoSpec {
@@ -365,6 +396,7 @@ fn build_window(kind: Kind, anchor: (i32, i32)) -> Option<PanelState> {
             rules_hidden: rule_rows.len() - rules_shown,
         }),
         kind == Kind::Popup,
+        kind == Kind::Settings,
     );
 
     register_class(kind);
@@ -526,15 +558,16 @@ fn build_window(kind: Kind, anchor: (i32, i32)) -> Option<PanelState> {
         }
 
         // Sección "Automatización" (T13).
-        let mut separator = None;
+        let to_rect = |r: &LRect| RECT {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        };
+        let mut separators = Vec::new();
         let mut auto_panel = None;
         if let Some(a) = &layout.auto {
-            separator = Some(RECT {
-                left: a.separator.left,
-                top: a.separator.top,
-                right: a.separator.right,
-                bottom: a.separator.bottom,
-            });
+            separators.push(to_rect(&a.separator));
             let label = |text: &str, r: &LRect| {
                 child(
                     w!("STATIC"),
@@ -634,6 +667,63 @@ fn build_window(kind: Kind, anchor: (i32, i32)) -> Option<PanelState> {
             }
         }
 
+        // Formulario "Nueva regla" (T15): solo en la ventana de ajustes. Se crea
+        // al final para que el orden de tabulación quede después de lo demás.
+        let mut form_ctl = None;
+        if let Some(f) = &layout.form {
+            separators.push(to_rect(&f.separator));
+            child(
+                w!("STATIC"),
+                "Nueva regla",
+                WINDOW_STYLE(SS_LEFT | SS_NOPREFIX),
+                &f.title,
+                0,
+            );
+            let mut edits = Vec::new();
+            for (i, ((fld, text), limit)) in f
+                .fields
+                .iter()
+                .zip(FORM_LABELS)
+                .zip(FORM_LIMITS)
+                .enumerate()
+            {
+                child(
+                    w!("STATIC"),
+                    text,
+                    WINDOW_STYLE(SS_LEFT | SS_NOPREFIX),
+                    &fld.label,
+                    0,
+                );
+                let initial = if i == FORM_FIELDS - 1 {
+                    FORM_DEFAULT_DAYS
+                } else {
+                    ""
+                };
+                let edit = child(
+                    w!("EDIT"),
+                    initial,
+                    WINDOW_STYLE(ES_AUTOHSCROLL) | WS_BORDER | WS_TABSTOP,
+                    &fld.edit,
+                    ID_FORM_BASE + i,
+                );
+                send_msg(edit, EM_SETLIMITTEXT, WPARAM(limit), LPARAM(0));
+                edits.push(edit);
+            }
+            let push = WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP;
+            let create = child(w!("BUTTON"), "Crear", push, &f.create, ID_FORM_CREATE);
+            if dark {
+                let _ = SetWindowTheme(create, w!("DarkMode_Explorer"), PCWSTR::null());
+            }
+            let message = child(
+                w!("STATIC"),
+                "",
+                WINDOW_STYLE(SS_LEFT | SS_NOPREFIX),
+                &f.message,
+                0,
+            );
+            form_ctl = Some(FormCtl { edits, message });
+        }
+
         let brush = CreateSolidBrush(COLORREF(palette.background.colorref()));
         PAINT.with(|p| {
             if let Ok(mut p) = p.try_borrow_mut() {
@@ -649,7 +739,7 @@ fn build_window(kind: Kind, anchor: (i32, i32)) -> Option<PanelState> {
                         frame: kind == Kind::Popup,
                         disabled_hwnds,
                         host: host.0 as isize,
-                        separator,
+                        separators,
                     },
                 ));
             }
@@ -664,6 +754,7 @@ fn build_window(kind: Kind, anchor: (i32, i32)) -> Option<PanelState> {
             brush,
             font,
             auto: auto_panel,
+            form: form_ctl,
         })
     }
 }
@@ -1228,6 +1319,139 @@ fn on_rule(index: usize, check: HWND) {
     }
 }
 
+/// Texto de un cuadro de edición.
+fn read_text(h: HWND) -> String {
+    let mut buf = [0u16; 256];
+    // SAFETY: `h` es un control vivo y `buf` es un búfer local.
+    let n = unsafe { GetWindowTextW(h, &mut buf) };
+    let n = usize::try_from(n).unwrap_or(0);
+    let units: Vec<u16> = buf.iter().copied().take(n).collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// Escribe `text` en la etiqueta de mensaje del formulario (si existe).
+fn set_form_message(text: &str) {
+    let h = with_state(|s| s.settings.as_ref()?.form.as_ref().map(|f| f.message)).flatten();
+    if let Some(h) = h {
+        set_text(h, text);
+    }
+}
+
+/// Botón "Crear" (o Enter en un campo): agrega el intervalo a `config.toml`,
+/// recarga la config y reconstruye la ventana para listar la regla nueva.
+/// Un error se muestra tal cual en la etiqueta y no cambia nada.
+fn on_create_rule() {
+    let values = with_state(|s| {
+        let f = s.settings.as_ref()?.form.as_ref()?;
+        Some(f.edits.iter().map(|h| read_text(*h)).collect::<Vec<_>>())
+    })
+    .flatten();
+    let Some(values) = values else { return };
+    let [nombre, desde, hasta, brillo, fuera, dias] = values.as_slice() else {
+        return;
+    };
+    let Some(path) = default_config_path() else {
+        set_form_message("No se encontró la carpeta de configuración.");
+        return;
+    };
+    let form = FormularioRegla {
+        nombre,
+        desde,
+        hasta,
+        brillo,
+        fuera,
+        dias,
+    };
+    match guardar_intervalo(&path, &form) {
+        Ok(cfg) => {
+            let host = with_state(|s| {
+                // Deja lista la lista de reglas antes de reconstruir; el motor
+                // recarga el archivo por su lado con `ConfigChanged`.
+                s.handle.set_auto(&cfg, Some(disabled_path(&path)));
+                let _ = s.events.send(Event::ConfigChanged);
+                s.hwnd
+            });
+            REBUILD_MESSAGE.with(|m| {
+                *m.borrow_mut() = Some(format!("Regla '{}' creada.", nombre.trim()));
+            });
+            if let Some(host) = host {
+                // Reconstrucción diferida: la ventana no se destruye dentro de
+                // su propio WM_COMMAND.
+                // SAFETY: PostMessageW es segura; falla sin efecto si la ventana ya no existe.
+                unsafe {
+                    let _ = PostMessageW(Some(host), WM_UI_REBUILD_SETTINGS, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+        Err(e) => set_form_message(&e),
+    }
+}
+
+/// Rehace la ventana de ajustes en el mismo sitio (tras crear una regla) para
+/// que la lista incluya la regla nueva, y muestra el mensaje de éxito.
+pub(super) fn rebuild_settings() {
+    let Some(old) = with_state(|s| {
+        let mut p = s.settings.take()?;
+        flush_pending(&mut p, &s.events);
+        Some(p)
+    })
+    .flatten() else {
+        return;
+    };
+    let mut r = RECT::default();
+    // SAFETY: `old.hwnd` es nuestra ventana, aún viva.
+    let visible = unsafe {
+        let _ = GetWindowRect(old.hwnd, &mut r);
+        IsWindowVisible(old.hwnd).as_bool()
+    };
+    destroy_state(old);
+    let Some(p) = build_window(Kind::Settings, (r.left, r.top)) else {
+        // No se pudo rehacer: se vuelve a crear al abrirla de nuevo.
+        with_state(|s| s.settings_win = Default::default());
+        return;
+    };
+    let hwnd = p.hwnd;
+    let has_auto = p.auto.is_some();
+    let first_edit = p.form.as_ref().and_then(|f| f.edits.first().copied());
+    with_state(|s| s.settings = Some(p));
+    if let Some(text) = REBUILD_MESSAGE.with(|m| m.borrow_mut().take()) {
+        set_form_message(&text);
+    }
+    // SAFETY: `hwnd` es la ventana recién creada, viva y de este hilo.
+    unsafe {
+        let _ = SetWindowPos(hwnd, None, r.left, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+        if visible {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            if has_auto {
+                SetTimer(Some(hwnd), TIMER_AUTO, AUTO_TICK_MS, None);
+            }
+            let _ = SetForegroundWindow(hwnd);
+            if let Some(h) = first_edit {
+                let _ = SetFocus(Some(h));
+            }
+        }
+    }
+    on_auto_tick(hwnd);
+}
+
+/// Navegación por teclado (Tab, Mayús+Tab, Enter) dentro de la ventana de
+/// ajustes: la misma `IsDialogMessageW` que usa Windows para los diálogos,
+/// sobre los controles con `WS_TABSTOP` que ya tenía. `true` = mensaje consumido.
+pub(super) fn settings_dialog_message(msg: &MSG) -> bool {
+    // Solo mensajes de teclado (WM_KEYFIRST a WM_KEYLAST = 0x100 a 0x109).
+    if msg.message.wrapping_sub(0x0100) > 9 {
+        return false;
+    }
+    let Some(win) = with_state(|s| s.settings.as_ref().map(|p| p.hwnd)).flatten() else {
+        return false;
+    };
+    // SAFETY: `win` es la ventana de ajustes viva y `msg` un mensaje del bucle.
+    unsafe {
+        (msg.hwnd == win || IsChild(win, msg.hwnd).as_bool())
+            && IsDialogMessageW(win, msg).as_bool()
+    }
+}
+
 fn paint_colors(win: HWND, hdc: HDC, hwnd_ctl: isize) -> Option<LRESULT> {
     paint_read(win.0 as isize, |info| {
         let color = if info.disabled_hwnds.contains(&hwnd_ctl) {
@@ -1280,21 +1504,23 @@ fn window_proc(kind: Kind, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_PAINT => {
-            let look = paint_read(hwnd.0 as isize, |i| (i.border, i.frame, i.separator));
+            let look = paint_read(hwnd.0 as isize, |i| {
+                (i.border, i.frame, i.separators.clone())
+            });
             let mut ps = PAINTSTRUCT::default();
             // SAFETY: par BeginPaint/EndPaint con estructura local; el pincel
             // temporal se borra antes de salir.
             unsafe {
                 let hdc = BeginPaint(hwnd, &mut ps);
-                if let Some((color, frame, separator)) = look {
+                if let Some((color, frame, separators)) = look {
                     let b = CreateSolidBrush(COLORREF(color));
                     if frame {
                         let mut r = RECT::default();
                         let _ = GetClientRect(hwnd, &mut r);
                         FrameRect(hdc, &r, b);
                     }
-                    if let Some(sep) = separator {
-                        FillRect(hdc, &sep, b);
+                    for sep in &separators {
+                        FillRect(hdc, sep, b);
                     }
                     let _ = DeleteObject(HGDIOBJ(b.0));
                 }
@@ -1302,7 +1528,7 @@ fn window_proc(kind: Kind, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             LRESULT(0)
         }
-        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT => {
             match paint_colors(hwnd, HDC(wparam.0 as *mut _), lparam.0) {
                 Some(r) => r,
                 // SAFETY: reenvío estándar.
@@ -1326,6 +1552,7 @@ fn window_proc(kind: Kind, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     ID_PAUSE => on_pause(),
                     ID_APPLY => on_apply(),
                     ID_SETTINGS => on_settings_button(),
+                    ID_FORM_CREATE | ID_OK => on_create_rule(),
                     i if (ID_PROFILE_BASE..ID_PROFILE_BASE + MAX_PROFILES_SHOWN).contains(&i) => {
                         on_profile(i - ID_PROFILE_BASE)
                     }
