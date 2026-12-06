@@ -22,8 +22,9 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NIM_SETVERSION, NIN_POPUPOPEN, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_WARNING,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_POPUPOPEN, NOTIFYICONDATAW,
+    NOTIFYICON_VERSION_4,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
@@ -43,6 +44,7 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_UI_REFRESH: u32 = WM_APP + 2;
 const WM_UI_SHOW: u32 = WM_APP + 3;
 const WM_UI_QUIT: u32 = WM_APP + 4;
+const WM_UI_NOTIFY: u32 = WM_APP + 6;
 /// Lo envía el panel al perder el foco (cierre diferido, sin reentrada).
 pub(super) const WM_UI_CLOSE_PANEL: u32 = WM_APP + 5;
 /// `NIN_KEYSELECT`: icono activado con el teclado (no está en el crate).
@@ -87,6 +89,7 @@ pub(super) fn post(hwnd: isize, msg: UiMessage) {
         UiMessage::Refresh => WM_UI_REFRESH,
         UiMessage::ShowPanel => WM_UI_SHOW,
         UiMessage::Quit => WM_UI_QUIT,
+        UiMessage::Notify => WM_UI_NOTIFY,
     };
     // SAFETY: PostMessageW es segura entre hilos; si la ventana ya no existe
     // simplemente falla y se ignora.
@@ -160,6 +163,32 @@ pub(super) fn refresh_tooltip() {
     if let Some((hwnd, icon)) = with_state(|s| (s.hwnd, s.icon)) {
         let nid = notify_data(hwnd, icon, &tip);
         // SAFETY: estructura local válida.
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+}
+
+/// Muestra como globo todos los avisos que otros hilos dejaron pendientes.
+fn show_pending_notices() {
+    let Some((hwnd, icon, handle)) = with_state(|s| (s.hwnd, s.icon, s.handle.clone())) else {
+        return;
+    };
+    for text in handle.take_notices() {
+        let mut nid = notify_data(hwnd, icon, "");
+        nid.uFlags = NIF_INFO;
+        nid.dwInfoFlags = NIIF_WARNING;
+        for (dst, src) in nid.szInfoTitle.iter_mut().zip("BrilloTray".encode_utf16()) {
+            *dst = src;
+        }
+        for (dst, src) in nid.szInfo.iter_mut().zip(text.encode_utf16()) {
+            *dst = src;
+        }
+        // Garantiza el NUL final aunque el texto llene el búfer.
+        if let Some(last) = nid.szInfo.last_mut() {
+            *last = 0;
+        }
+        // SAFETY: estructura local completamente inicializada.
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
@@ -340,6 +369,10 @@ unsafe extern "system" fn host_proc(
             panel::close();
             LRESULT(0)
         }
+        WM_UI_NOTIFY => {
+            show_pending_notices();
+            LRESULT(0)
+        }
         WM_UI_QUIT => {
             // SAFETY: sin precondiciones.
             unsafe { PostQuitMessage(0) };
@@ -426,6 +459,8 @@ pub(super) fn run(ctx: UiContext) -> Result<(), UiError> {
         ctx_handle.set_hwnd(hwnd.0 as isize);
 
         add_icon(hwnd, icon, &tooltip(&monitors_snapshot()));
+        // Avisos que llegaron antes de que existiera el icono (p. ej. config con errores).
+        show_pending_notices();
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {

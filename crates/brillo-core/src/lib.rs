@@ -17,9 +17,15 @@ pub mod config;
 pub mod engine;
 /// Fades de brillo con pasos limitados (T3).
 pub mod fade;
+/// Lectura de la config desde disco y texto de los globos de error (T10).
+pub mod glue;
 pub mod ipc;
 pub mod log;
 pub mod mock;
 pub mod model;
+/// Rutas de la config: `%APPDATA%` o modo portable (T10).
+pub mod paths;
 pub mod scheduler;
 pub mod sun;
+/// Trabajador DDC: agrupa los `Set`, escribe al backend y registra el resultado (T10).
+pub mod worker;

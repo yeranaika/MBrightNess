@@ -60,6 +60,8 @@ struct Shared {
     /// `HWND` de la ventana anfitriona (0 = aún no existe).
     hwnd: AtomicIsize,
     profiles: Mutex<Vec<Perfil>>,
+    /// Avisos pendientes de mostrar como globo de la bandeja.
+    notices: Mutex<Vec<String>>,
 }
 
 /// Mensajes que otros hilos pueden enviar a la UI.
@@ -71,6 +73,8 @@ pub(crate) enum UiMessage {
     ShowPanel,
     /// Cerrar la UI.
     Quit,
+    /// Mostrar los avisos pendientes como globo.
+    Notify,
 }
 
 /// Asa para hablar con la UI desde otros hilos.
@@ -110,6 +114,24 @@ impl UiHandle {
     /// Pide a la UI mostrar el panel.
     pub fn show_panel(&self) {
         self.post(UiMessage::ShowPanel);
+    }
+
+    /// Muestra un globo de la bandeja con `text` (RF-13, RF-15). Si la UI aún
+    /// no existe, el aviso espera y se muestra al crearse el icono.
+    pub fn notify(&self, text: &str) {
+        if let Ok(mut n) = self.shared.notices.lock() {
+            n.push(text.to_owned());
+        }
+        self.post(UiMessage::Notify);
+    }
+
+    /// Saca los avisos pendientes (los consume la UI).
+    pub(crate) fn take_notices(&self) -> Vec<String> {
+        self.shared
+            .notices
+            .lock()
+            .map(|mut n| std::mem::take(&mut *n))
+            .unwrap_or_default()
     }
 
     /// Pide a la UI terminar su bucle de mensajes.
