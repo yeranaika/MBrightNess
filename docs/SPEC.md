@@ -545,3 +545,23 @@ Reglas:
   no inventes una solución.
 - Al final de cada ola, dame un resumen: tareas cerradas, pruebas que pasan,
   bloqueos y qué necesitas de mí.
+
+## Extensión T13 — Panel de automatización (pedido del usuario, 2026-12-05)
+
+El panel de T7 gana una sección "Automatización" debajo de los controles de brillo:
+
+- **Estado**: `Activa`, `En pausa` o `Override manual` (indicando el motivo:
+  `hasta la próxima regla` o `N min`).
+- **Regla vigente**: nombre, brillo y destinos; y **próxima activación** con
+  cuenta regresiva (`18:42 · en 2 h 13 min`), refrescada sin repintar la ventana entera.
+- **Botones** `Pausar`/`Reanudar` y `Aplicar ahora` (mismos `Event` que RF-08).
+- **Perfiles**: un botón por perfil de `[perfiles]`; si no hay perfiles, la fila no aparece.
+- **Lista de reglas**: una fila por `[[regla]]` con nombre, disparador y brillo, con
+  casilla para activarla/desactivarla. El estado se guarda en
+  `%APPDATA%\BrilloTray\reglas-deshabilitadas.json` (nombres), **NUNCA** en
+  `config.toml`; al cargar la config esas reglas se excluyen y se recarga.
+- La lógica pura (estado, cuenta regresiva, formato, toggles) vive en un módulo sin
+  Win32 con pruebas en Linux; el glue Win32 queda delgado.
+
+Aceptación: pruebas unitarias del estado del panel; `fmt`/`clippy` en verde;
+el panel sigue abriendo en < 150 ms.
