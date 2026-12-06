@@ -1,8 +1,13 @@
 //! Panel emergente sin bordes junto a la bandeja (RF-06): un `TRACKBAR_CLASS`
 //! por monitor, su porcentaje y la casilla "Mover juntos". Solo Windows.
 //!
-//! * Se crea al abrir y se destruye al cerrar: así toma el DPI y el tema
-//!   vigentes cada vez (RNF-11, RNF-12) y en reposo no ocupa nada (RNF-02).
+//! T14: el mismo contenido (`build_window`) también se usa en la ventana de
+//! ajustes independiente (`WS_OVERLAPPEDWINDOW`), que se crea una vez, se
+//! oculta con la X y comparte estado con el panel (`UiHandle`, modelo y
+//! `s.link_all`): mover un control en una se refleja en la otra.
+//!
+//! * El panel se crea al abrir y se destruye al cerrar: así toma el DPI y el
+//!   tema vigentes cada vez (RNF-11, RNF-12) y en reposo no ocupa nada (RNF-02).
 //! * Todas las medidas salen de `layout` en píxeles físicos (PerMonitorV2).
 //! * Los cambios del slider pasan por `RowThrottles` (RF-07): máximo un
 //!   `Event::Manual` cada 100 ms por monitor, y el valor final siempre sale.
@@ -26,28 +31,32 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
     SetWindowTheme, TBS_HORZ, TBS_NOTICKS, TB_ENDTRACK, TRACKBAR_CLASS,
 };
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, SystemParametersInfoForDpi, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::HiDpi::{
+    AdjustWindowRectExForDpi, GetDpiForMonitor, SystemParametersInfoForDpi, MDT_EFFECTIVE_DPI,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetCapture, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, KillTimer, PostMessageW,
-    RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowTextW, ShowWindow, BM_GETCHECK,
-    BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_PUSHBUTTON, HMENU, NONCLIENTMETRICSW,
-    SPI_GETNONCLIENTMETRICS, SW_SHOW, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE,
-    WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_HSCROLL, WM_PAINT, WM_SETFONT,
-    WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WS_TABSTOP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetParent, KillTimer,
+    LoadCursorW, PostMessageW, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowTextW,
+    ShowWindow, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_PUSHBUTTON, HMENU,
+    IDC_ARROW, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_RESTORE, SW_SHOW,
+    WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
+    WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_HSCROLL, WM_PAINT, WM_SETFONT, WM_SIZE, WM_TIMER,
+    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
+    WS_POPUP, WS_TABSTOP, WS_VISIBLE,
 };
 
 use super::auto_state::{
     build_view, profile_buttons, AutoConfig, EngineStatus, MAX_PROFILES_SHOWN, MAX_RULES_SHOWN,
 };
 use super::layout::{
-    detect_edge, panel_layout_with, place_panel, AutoSpec, Rect as LRect, BASE_DPI,
+    detect_edge, panel_layout_full, place_panel, AutoSpec, Rect as LRect, BASE_DPI,
 };
 use super::model::PanelModel;
 use super::theme::{system_theme, Palette, Theme};
 use super::throttle::RowThrottles;
 use super::tray::{self, with_state, WM_UI_CLOSE_PANEL};
+use super::window_state::{WinCmd, WinEvent};
 
 const TIMER_FLUSH: usize = 1;
 /// Refresco de la cuenta regresiva (T13): 1 vez por segundo.
@@ -58,9 +67,24 @@ const STATUS_WAIT: Duration = Duration::from_millis(20);
 const ID_CHECK: usize = 100;
 const ID_PAUSE: usize = 101;
 const ID_APPLY: usize = 102;
+/// Botón "Ajustes" del panel emergente (T14).
+const ID_SETTINGS: usize = 103;
 const ID_SLIDER_BASE: usize = 200;
 const ID_PROFILE_BASE: usize = 300;
 const ID_RULE_BASE: usize = 400;
+/// Título de la ventana de ajustes.
+const SETTINGS_TITLE: PCWSTR = w!("BrilloTray — Ajustes");
+/// `WM_SIZE`: la ventana quedó minimizada.
+const SIZE_MINIMIZED: usize = 1;
+
+/// Cuál de las dos ventanas con el mismo contenido.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// Panel emergente junto a la bandeja (`WS_POPUP`).
+    Popup,
+    /// Ventana de ajustes independiente (`WS_OVERLAPPEDWINDOW`, T14).
+    Settings,
+}
 
 pub(super) struct PanelState {
     hwnd: HWND,
@@ -68,10 +92,37 @@ pub(super) struct PanelState {
     pub(super) throttles: RowThrottles,
     sliders: Vec<HWND>,
     pct_labels: Vec<HWND>,
+    /// Casilla "Mover juntos".
+    check: HWND,
     brush: HBRUSH,
     font: Option<HFONT>,
     /// Sección "Automatización" (T13).
     pub(super) auto: Option<AutoPanel>,
+}
+
+/// Las ventanas abiertas (panel y/o ajustes), para aplicar un cambio a ambas.
+fn states<'a>(
+    popup: &'a mut Option<PanelState>,
+    settings: &'a mut Option<PanelState>,
+) -> impl Iterator<Item = &'a mut PanelState> {
+    popup.iter_mut().chain(settings.iter_mut())
+}
+
+/// Secciones "Automatización" de las ventanas abiertas.
+fn autos<'a>(
+    popup: &'a mut Option<PanelState>,
+    settings: &'a mut Option<PanelState>,
+) -> impl Iterator<Item = &'a mut AutoPanel> {
+    states(popup, settings).filter_map(|p| p.auto.as_mut())
+}
+
+/// La ventana (panel o ajustes) cuyo `HWND` es `h`.
+fn by_hwnd<'a>(
+    popup: &'a mut Option<PanelState>,
+    settings: &'a mut Option<PanelState>,
+    h: HWND,
+) -> Option<&'a mut PanelState> {
+    states(popup, settings).find(|p| p.hwnd == h)
 }
 
 /// Casilla de una regla en la lista.
@@ -133,6 +184,8 @@ struct PaintInfo {
     disabled: u32,
     background: u32,
     border: u32,
+    /// Dibuja un marco de 1 px (solo el panel emergente).
+    frame: bool,
     disabled_hwnds: Vec<isize>,
     host: isize,
     /// Línea sobre la sección "Automatización".
@@ -140,7 +193,16 @@ struct PaintInfo {
 }
 
 thread_local! {
-    static PAINT: RefCell<Option<PaintInfo>> = const { RefCell::new(None) };
+    /// Un `PaintInfo` por ventana (clave: su `HWND`).
+    static PAINT: RefCell<Vec<(isize, PaintInfo)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Lee el `PaintInfo` de la ventana `win` sin fallar si está prestado.
+fn paint_read<R>(win: isize, f: impl FnOnce(&PaintInfo) -> R) -> Option<R> {
+    PAINT.with(|c| {
+        let c = c.try_borrow().ok()?;
+        c.iter().find(|(w, _)| *w == win).map(|(_, i)| f(i))
+    })
 }
 
 const WM_USER: u32 = 0x0400;
@@ -170,6 +232,14 @@ fn set_text(h: HWND, text: &str) {
     // SAFETY: `t` está terminado en NUL y vive durante la llamada.
     unsafe {
         let _ = SetWindowTextW(h, PCWSTR(t.as_ptr()));
+    }
+}
+
+/// Marca o desmarca una casilla sin notificar al padre.
+fn set_check(h: HWND, on: bool) {
+    // SAFETY: control vivo; BM_SETCHECK no notifica al padre.
+    unsafe {
+        send_msg(h, BM_SETCHECK, WPARAM(usize::from(on)), LPARAM(0));
     }
 }
 
@@ -232,37 +302,51 @@ fn system_font(dpi: u32) -> Option<HFONT> {
     }
 }
 
-fn register_class() {
+fn register_class(kind: Kind) {
     use std::sync::Once;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
+    static POPUP: Once = Once::new();
+    static SETTINGS: Once = Once::new();
+    let once = match kind {
+        Kind::Popup => &POPUP,
+        Kind::Settings => &SETTINGS,
+    };
+    once.call_once(|| {
         // SAFETY: clase con wndproc estática y nombre literal.
         unsafe {
             let Ok(module) = GetModuleHandleW(None) else {
                 return;
             };
-            let wc = WNDCLASSEXW {
-                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                lpfnWndProc: Some(panel_proc),
-                hInstance: module.into(),
-                lpszClassName: w!("BrilloTrayPanel"),
-                ..Default::default()
+            let wc = match kind {
+                Kind::Popup => WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(panel_proc),
+                    hInstance: module.into(),
+                    lpszClassName: w!("BrilloTrayPanel"),
+                    ..Default::default()
+                },
+                Kind::Settings => WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(settings_proc),
+                    hInstance: module.into(),
+                    lpszClassName: w!("BrilloTraySettings"),
+                    hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                    ..Default::default()
+                },
             };
             RegisterClassExW(&wc);
         }
     });
 }
 
-/// Abre el panel junto a `anchor` (posición del icono en pantalla).
-pub(super) fn open(anchor: (i32, i32)) {
-    let started = Instant::now();
-    if with_state(|s| s.panel.is_some()).unwrap_or(true) {
-        return;
-    }
+/// Crea la ventana `kind` con todos sus controles (sin mostrarla) y deja
+/// registrado su `PaintInfo`. Es el único sitio que construye el contenido:
+/// el panel emergente y la ventana de ajustes lo comparten (T14).
+///
+/// `anchor` es el punto de pantalla que decide monitor y DPI; para el panel
+/// además fija la posición junto al icono.
+fn build_window(kind: Kind, anchor: (i32, i32)) -> Option<PanelState> {
     let monitors = tray::monitors_snapshot();
-    let Some((host, link_all)) = with_state(|s| (s.hwnd, s.link_all)) else {
-        return;
-    };
+    let (host, link_all) = with_state(|s| (s.hwnd, s.link_all))?;
     let model = PanelModel::from_monitors(&monitors, link_all);
     let theme = system_theme();
     let palette = Palette::for_theme(theme);
@@ -272,7 +356,7 @@ pub(super) fn open(anchor: (i32, i32)) {
     let buttons = profile_buttons(&profile_names);
     let rule_rows = auto_cfg.rule_rows();
     let rules_shown = rule_rows.len().min(MAX_RULES_SHOWN);
-    let layout = panel_layout_with(
+    let layout = panel_layout_full(
         model.rows.len(),
         dpi,
         Some(AutoSpec {
@@ -280,39 +364,71 @@ pub(super) fn open(anchor: (i32, i32)) {
             rules: rules_shown,
             rules_hidden: rule_rows.len() - rules_shown,
         }),
-    );
-    let pos = place_panel(
-        (layout.width, layout.height),
-        anchor,
-        detect_edge(monitor, work),
-        work,
-        dpi,
+        kind == Kind::Popup,
     );
 
-    register_class();
+    register_class(kind);
     // SAFETY: todas las ventanas hijas se crean sobre `hwnd` y mueren con él;
     // las cadenas anchas viven hasta el final de cada llamada; el estado no
     // está prestado durante las llamadas (las wndproc caen a DefWindowProcW).
     unsafe {
-        let Ok(module) = GetModuleHandleW(None) else {
-            return;
-        };
+        let module = GetModuleHandleW(None).ok()?;
         let hinst = module.into();
-        let Ok(hwnd) = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-            w!("BrilloTrayPanel"),
-            w!("BrilloTray"),
-            WS_POPUP | WS_CLIPCHILDREN,
-            pos.0,
-            pos.1,
-            layout.width,
-            layout.height,
-            Some(host),
-            None,
-            Some(hinst),
-            None,
-        ) else {
-            return;
+        let hwnd = match kind {
+            Kind::Popup => {
+                let pos = place_panel(
+                    (layout.width, layout.height),
+                    anchor,
+                    detect_edge(monitor, work),
+                    work,
+                    dpi,
+                );
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                    w!("BrilloTrayPanel"),
+                    w!("BrilloTray"),
+                    WS_POPUP | WS_CLIPCHILDREN,
+                    pos.0,
+                    pos.1,
+                    layout.width,
+                    layout.height,
+                    Some(host),
+                    None,
+                    Some(hinst),
+                    None,
+                )
+                .ok()?
+            }
+            Kind::Settings => {
+                // El área cliente mide lo que el layout; se agrega el marco.
+                let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+                let mut frame = RECT {
+                    left: 0,
+                    top: 0,
+                    right: layout.width,
+                    bottom: layout.height,
+                };
+                let _ = AdjustWindowRectExForDpi(&mut frame, style, false, WINDOW_EX_STYLE(0), dpi);
+                let (ww, wh) = (frame.right - frame.left, frame.bottom - frame.top);
+                // Centrada en la zona de trabajo del monitor del cursor.
+                let x = work.left + ((work.width() - ww) / 2).max(0);
+                let y = work.top + ((work.height() - wh) / 2).max(0);
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("BrilloTraySettings"),
+                    SETTINGS_TITLE,
+                    style,
+                    x,
+                    y,
+                    ww,
+                    wh,
+                    None,
+                    None,
+                    Some(hinst),
+                    None,
+                )
+                .ok()?
+            }
         };
 
         let font = system_font(dpi);
@@ -404,12 +520,7 @@ pub(super) fn open(anchor: (i32, i32)) {
             &layout.check,
             ID_CHECK,
         );
-        send_msg(
-            check,
-            BM_SETCHECK,
-            WPARAM(usize::from(model.link_all)),
-            LPARAM(0),
-        );
+        set_check(check, model.link_all);
         if dark {
             let _ = SetWindowTheme(check, w!("DarkMode_Explorer"), PCWSTR::null());
         }
@@ -467,12 +578,7 @@ pub(super) fn open(anchor: (i32, i32)) {
                     &r.check,
                     ID_RULE_BASE + i,
                 );
-                send_msg(
-                    check,
-                    BM_SETCHECK,
-                    WPARAM(usize::from(row.enabled)),
-                    LPARAM(0),
-                );
+                set_check(check, row.enabled);
                 let detail = child(
                     w!("STATIC"),
                     &row.detail(),
@@ -519,40 +625,101 @@ pub(super) fn open(anchor: (i32, i32)) {
             });
         }
 
+        // Botón "Ajustes" al pie del panel emergente (T14).
+        if let Some(r) = &layout.settings {
+            let push = WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP;
+            let h = child(w!("BUTTON"), "Ajustes", push, r, ID_SETTINGS);
+            if dark {
+                let _ = SetWindowTheme(h, w!("DarkMode_Explorer"), PCWSTR::null());
+            }
+        }
+
         let brush = CreateSolidBrush(COLORREF(palette.background.colorref()));
         PAINT.with(|p| {
-            *p.borrow_mut() = Some(PaintInfo {
-                brush,
-                text: palette.text.colorref(),
-                disabled: palette.text_disabled.colorref(),
-                background: palette.background.colorref(),
-                border: palette.border.colorref(),
-                disabled_hwnds,
-                host: host.0 as isize,
-                separator,
-            });
+            if let Ok(mut p) = p.try_borrow_mut() {
+                p.retain(|(w, _)| *w != hwnd.0 as isize);
+                p.push((
+                    hwnd.0 as isize,
+                    PaintInfo {
+                        brush,
+                        text: palette.text.colorref(),
+                        disabled: palette.text_disabled.colorref(),
+                        background: palette.background.colorref(),
+                        border: palette.border.colorref(),
+                        frame: kind == Kind::Popup,
+                        disabled_hwnds,
+                        host: host.0 as isize,
+                        separator,
+                    },
+                ));
+            }
         });
-        let first_enabled = model
-            .rows
-            .iter()
-            .position(|r| r.enabled)
-            .and_then(|i| sliders.get(i).copied());
-        let rows = model.rows.len();
-        with_state(|s| {
-            s.panel = Some(PanelState {
-                hwnd,
-                model,
-                throttles: RowThrottles::new(rows),
-                sliders,
-                pct_labels,
-                brush,
-                font,
-                auto: auto_panel,
-            });
-        });
+        Some(PanelState {
+            hwnd,
+            model,
+            throttles: RowThrottles::new(sliders.len()),
+            sliders,
+            pct_labels,
+            check,
+            brush,
+            font,
+            auto: auto_panel,
+        })
+    }
+}
 
+/// Destruye la ventana de `p` y libera sus objetos GDI.
+fn destroy_state(p: PanelState) {
+    // SAFETY: `p.hwnd` es nuestro; los objetos GDI se borran después de
+    // destruir la ventana que los usaba.
+    unsafe {
+        let _ = KillTimer(Some(p.hwnd), TIMER_FLUSH);
+        let _ = KillTimer(Some(p.hwnd), TIMER_AUTO);
+        let _ = DestroyWindow(p.hwnd);
+        let _ = DeleteObject(HGDIOBJ(p.brush.0));
+        if let Some(f) = p.font {
+            let _ = DeleteObject(HGDIOBJ(f.0));
+        }
+    }
+    PAINT.with(|c| {
+        if let Ok(mut c) = c.try_borrow_mut() {
+            c.retain(|(w, _)| *w != p.hwnd.0 as isize);
+        }
+    });
+}
+
+/// Envía como `Event::Manual` los valores que el throttle aún retiene.
+fn flush_pending(p: &mut PanelState, events: &Sender<Event>) {
+    let pending = p.throttles.flush_all(Instant::now());
+    let actions = p.model.actions_for(&pending);
+    if !actions.is_empty() {
+        let _ = events.send(Event::Manual { actions });
+    }
+}
+
+/// Abre el panel junto a `anchor` (posición del icono en pantalla).
+pub(super) fn open(anchor: (i32, i32)) {
+    let started = Instant::now();
+    if with_state(|s| s.panel.is_some()).unwrap_or(true) {
+        return;
+    }
+    let Some(p) = build_window(Kind::Popup, anchor) else {
+        return;
+    };
+    let hwnd = p.hwnd;
+    let first_enabled = p
+        .model
+        .rows
+        .iter()
+        .position(|r| r.enabled)
+        .and_then(|i| p.sliders.get(i).copied());
+    let has_auto = p.auto.is_some();
+    with_state(|s| s.panel = Some(p));
+
+    // SAFETY: `hwnd` y los controles son de esta ventana, viva y de este hilo.
+    unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
-        if with_state(|s| s.panel.as_ref().is_some_and(|p| p.auto.is_some())).unwrap_or(false) {
+        if has_auto {
             SetTimer(Some(hwnd), TIMER_AUTO, AUTO_TICK_MS, None);
         }
         let _ = SetForegroundWindow(hwnd);
@@ -574,58 +741,153 @@ fn notify_opened(elapsed: Duration) {
 pub(super) fn close() {
     let taken = with_state(|s| {
         let mut p = s.panel.take()?;
-        let pending = p.throttles.flush_all(Instant::now());
-        let actions = p.model.actions_for(&pending);
-        if !actions.is_empty() {
-            let _ = s.events.send(Event::Manual { actions });
-        }
+        flush_pending(&mut p, &s.events);
         s.link_all = p.model.link_all;
         s.last_close = Some(Instant::now());
         Some(p)
     })
     .flatten();
-    let Some(p) = taken else { return };
-    // SAFETY: `p.hwnd` es nuestro; los objetos GDI se borran después de
-    // destruir la ventana que los usaba.
-    unsafe {
-        let _ = KillTimer(Some(p.hwnd), TIMER_FLUSH);
-        let _ = KillTimer(Some(p.hwnd), TIMER_AUTO);
-        let _ = DestroyWindow(p.hwnd);
-        let _ = DeleteObject(HGDIOBJ(p.brush.0));
-        if let Some(f) = p.font {
-            let _ = DeleteObject(HGDIOBJ(f.0));
-        }
+    if let Some(p) = taken {
+        destroy_state(p);
     }
-    PAINT.with(|c| {
-        if let Ok(mut c) = c.try_borrow_mut() {
-            *c = None;
-        }
-    });
 }
 
-/// Actualiza porcentajes del panel abierto tras un cambio externo (reglas,
-/// CLI). No hace nada mientras el usuario arrastra un slider.
+/// ¿La ventana de ajustes oculta quedó desfasada (otro número de monitores o
+/// reglas/perfiles distintos)? Entonces se reconstruye al volver a abrirla.
+fn settings_is_stale() -> bool {
+    let monitors = tray::monitors_snapshot();
+    with_state(|s| {
+        let fresh = s.handle.auto_config().layout_key();
+        s.settings.as_ref().is_none_or(|p| {
+            p.model.rows.len() != monitors.len()
+                || p.auto.as_ref().is_some_and(|a| a.cfg.layout_key() != fresh)
+        })
+    })
+    .unwrap_or(false)
+}
+
+/// Abre (o trae al frente) la ventana de ajustes. Se crea la primera vez y
+/// después solo se muestra/oculta; nunca se destruye hasta salir (T14).
+pub(super) fn open_settings() {
+    let Some(mut cmd) = with_state(|s| s.settings_win.apply(WinEvent::Open)) else {
+        return;
+    };
+    if cmd == WinCmd::None {
+        return;
+    }
+    // Una ventana oculta con datos viejos se rehace antes de mostrarla.
+    if cmd == WinCmd::Show && settings_is_stale() {
+        if let Some(p) = with_state(|s| s.settings.take()).flatten() {
+            destroy_state(p);
+        }
+        cmd = WinCmd::Create;
+    }
+    if cmd == WinCmd::Create {
+        let anchor = tray::cursor_pos();
+        match build_window(Kind::Settings, anchor) {
+            Some(p) => {
+                with_state(|s| s.settings = Some(p));
+            }
+            None => {
+                // No se pudo crear: queda como si nunca se hubiera pedido.
+                with_state(|s| s.settings_win = Default::default());
+                return;
+            }
+        }
+    }
+    let Some((hwnd, has_auto)) =
+        with_state(|s| s.settings.as_ref().map(|p| (p.hwnd, p.auto.is_some()))).flatten()
+    else {
+        return;
+    };
+    // Puesta al día con lo que cambió mientras estaba oculta.
+    refresh_open_panel();
+    on_auto_tick(hwnd);
+    // SAFETY: `hwnd` es la ventana de ajustes, viva y de este hilo.
+    unsafe {
+        let _ = ShowWindow(
+            hwnd,
+            if cmd == WinCmd::Restore {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            },
+        );
+        if has_auto {
+            SetTimer(Some(hwnd), TIMER_AUTO, AUTO_TICK_MS, None);
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// `WM_CLOSE` de la ventana de ajustes: se oculta, no se destruye y no se
+/// toca el bucle de mensajes (la app sigue en la bandeja).
+fn on_settings_close(hwnd: HWND) {
+    let cmd = with_state(|s| {
+        let cmd = s.settings_win.apply(WinEvent::Close);
+        if cmd == WinCmd::Hide {
+            if let Some(p) = s.settings.as_mut() {
+                flush_pending(p, &s.events);
+            }
+        }
+        cmd
+    });
+    // Si el estado estaba ocupado igual se oculta: es lo que pidió el usuario.
+    if matches!(cmd, Some(WinCmd::Hide) | None) {
+        // SAFETY: `hwnd` es la ventana que recibió WM_CLOSE.
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_FLUSH);
+            let _ = KillTimer(Some(hwnd), TIMER_AUTO);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+/// `WM_SIZE` de la ventana de ajustes: solo registra minimizar/restaurar.
+fn on_settings_size(wparam: WPARAM) {
+    let ev = if wparam.0 == SIZE_MINIMIZED {
+        WinEvent::Minimized
+    } else {
+        WinEvent::Restored
+    };
+    with_state(|s| s.settings_win.apply(ev));
+}
+
+/// Destruye la ventana de ajustes al salir de la app (único caso).
+pub(super) fn destroy_settings() {
+    let cmd = with_state(|s| s.settings_win.apply(WinEvent::Quit)).unwrap_or(WinCmd::None);
+    if cmd.destroys() {
+        if let Some(p) = with_state(|s| s.settings.take()).flatten() {
+            destroy_state(p);
+        }
+    }
+}
+
+/// Actualiza porcentajes de las ventanas abiertas (panel y ajustes, aunque
+/// esté oculta) tras un cambio externo (reglas, CLI). No hace nada mientras
+/// el usuario arrastra un slider.
 pub(super) fn refresh_open_panel() {
     // SAFETY: GetCapture no tiene precondiciones.
     if unsafe { !GetCapture().is_invalid() } {
         return;
     }
-    if with_state(|s| s.panel.is_none()).unwrap_or(true) {
+    if with_state(|s| s.panel.is_none() && s.settings.is_none()).unwrap_or(true) {
         return;
     }
     let monitors = tray::monitors_snapshot();
     let updates = with_state(|s| {
-        let p = s.panel.as_mut()?;
-        if monitors.len() != p.model.rows.len() {
-            return None;
-        }
         let mut out = Vec::new();
-        for (i, m) in monitors.iter().enumerate() {
-            let pct = m.brightness.unwrap_or(0).min(100);
-            let row = &mut p.model.rows[i];
-            if row.enabled && row.percent != pct {
-                row.percent = pct;
-                out.push((p.sliders[i], p.pct_labels[i], pct, row.percent_text()));
+        for p in states(&mut s.panel, &mut s.settings) {
+            if monitors.len() != p.model.rows.len() {
+                continue;
+            }
+            for (i, m) in monitors.iter().enumerate() {
+                let pct = m.brightness.unwrap_or(0).min(100);
+                let row = &mut p.model.rows[i];
+                if row.enabled && row.percent != pct {
+                    row.percent = pct;
+                    out.push((p.sliders[i], p.pct_labels[i], pct, row.percent_text()));
+                }
             }
         }
         Some(out)
@@ -633,7 +895,7 @@ pub(super) fn refresh_open_panel() {
     .flatten()
     .unwrap_or_default();
     for (slider, label, pct, text) in updates {
-        // SAFETY: handles de controles vivos del panel abierto.
+        // SAFETY: handles de controles vivos de las ventanas abiertas.
         unsafe {
             send_msg(slider, TBM_SETPOS, WPARAM(1), LPARAM(pct as isize));
         }
@@ -653,7 +915,15 @@ struct SliderUpdate {
 fn on_slider(slider: HWND, pos: u8, ended: bool) {
     let update = with_state(|s| {
         let now = Instant::now();
-        let p = s.panel.as_mut()?;
+        let owns = |o: &Option<PanelState>| o.as_ref().is_some_and(|p| p.sliders.contains(&slider));
+        let (src, other) = if owns(&s.panel) {
+            (&mut s.panel, &mut s.settings)
+        } else if owns(&s.settings) {
+            (&mut s.settings, &mut s.panel)
+        } else {
+            return None;
+        };
+        let p = src.as_mut()?;
         let row = p.sliders.iter().position(|h| *h == slider)?;
         let affected = p.model.set_percent(row, pos);
         let mut changes: Vec<(usize, u8)> = Vec::new();
@@ -680,11 +950,20 @@ fn on_slider(slider: HWND, pos: u8, ended: bool) {
             .throttles
             .next_deadline(now)
             .map(|d| (d.as_millis() as u32).max(1));
+        let panel = p.hwnd;
+        // La otra ventana (si existe) refleja el mismo valor.
+        let snapshot = p.model.clone();
+        if let Some(o) = other.as_mut() {
+            for i in o.model.sync_from(&snapshot) {
+                texts.push((o.pct_labels[i], o.model.rows[i].percent_text()));
+                positions.push((o.sliders[i], o.model.rows[i].percent));
+            }
+        }
         Some(SliderUpdate {
             texts,
             positions,
             timer_ms,
-            panel: p.hwnd,
+            panel,
         })
     })
     .flatten();
@@ -706,7 +985,7 @@ fn on_slider(slider: HWND, pos: u8, ended: bool) {
 fn on_timer(panel: HWND) {
     let next = with_state(|s| {
         let now = Instant::now();
-        let p = s.panel.as_mut()?;
+        let p = by_hwnd(&mut s.panel, &mut s.settings, panel)?;
         let due = p.throttles.due(now);
         let actions = p.model.actions_for(&due);
         if !actions.is_empty() {
@@ -735,12 +1014,21 @@ fn on_timer(panel: HWND) {
 fn on_check(check: HWND) {
     // SAFETY: `check` es el control que envió BN_CLICKED.
     let checked = unsafe { send_msg(check, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 != 0 };
-    with_state(|s| {
+    let others = with_state(|s| {
         s.link_all = checked;
-        if let Some(p) = s.panel.as_mut() {
+        let mut others = Vec::new();
+        for p in states(&mut s.panel, &mut s.settings) {
             p.model.link_all = checked;
+            if p.check != check {
+                others.push(p.check);
+            }
         }
-    });
+        others
+    })
+    .unwrap_or_default();
+    for h in others {
+        set_check(h, checked);
+    }
 }
 
 /// Estado del motor al abrir: espera un instante la respuesta y, si no llega,
@@ -765,23 +1053,24 @@ fn initial_status() -> (EngineStatus, Option<Receiver<IpcResponse>>) {
 }
 
 /// Reescribe solo los textos de la sección que cambiaron (no repinta el resto
-/// de la ventana ni toca monitores/DDC).
+/// de la ventana ni toca monitores/DDC), en las ventanas abiertas.
 fn refresh_auto_texts() {
     let updates = with_state(|s| {
-        let a = s.panel.as_mut()?.auto.as_mut()?;
-        let view = build_view(&a.cfg, a.status, Local::now());
-        let new = [
-            view.status,
-            view.current,
-            view.next,
-            view.pause_label.to_string(),
-        ];
-        let targets = [a.status_h, a.current_h, a.next_h, a.pause_h];
         let mut out = Vec::new();
-        for ((shown, text), h) in a.shown.iter_mut().zip(new).zip(targets) {
-            if *shown != text {
-                out.push((h, text.clone()));
-                *shown = text;
+        for a in autos(&mut s.panel, &mut s.settings) {
+            let view = build_view(&a.cfg, a.status, Local::now());
+            let new = [
+                view.status,
+                view.current,
+                view.next,
+                view.pause_label.to_string(),
+            ];
+            let targets = [a.status_h, a.current_h, a.next_h, a.pause_h];
+            for ((shown, text), h) in a.shown.iter_mut().zip(new).zip(targets) {
+                if *shown != text {
+                    out.push((h, text.clone()));
+                    *shown = text;
+                }
             }
         }
         Some(out)
@@ -795,28 +1084,32 @@ fn refresh_auto_texts() {
 
 /// Marca (o desmarca) un control de texto como apagado y lo repinta.
 fn set_grey(h: HWND, grey: bool) {
-    PAINT.with(|c| {
-        if let Ok(mut c) = c.try_borrow_mut() {
-            if let Some(info) = c.as_mut() {
-                let id = h.0 as isize;
-                info.disabled_hwnds.retain(|x| *x != id);
-                if grey {
-                    info.disabled_hwnds.push(id);
+    // SAFETY: `h` es un control vivo de una ventana abierta.
+    let parent = unsafe { GetParent(h).ok() };
+    if let Some(parent) = parent {
+        PAINT.with(|c| {
+            if let Ok(mut c) = c.try_borrow_mut() {
+                if let Some((_, info)) = c.iter_mut().find(|(w, _)| *w == parent.0 as isize) {
+                    let id = h.0 as isize;
+                    info.disabled_hwnds.retain(|x| *x != id);
+                    if grey {
+                        info.disabled_hwnds.push(id);
+                    }
                 }
             }
-        }
-    });
-    // SAFETY: `h` es un control vivo del panel abierto.
+        });
+    }
+    // SAFETY: igual que arriba.
     unsafe {
         let _ = InvalidateRect(Some(h), None, true);
     }
 }
 
-/// Tick de 1 s: recoge el estado del motor, sincroniza las reglas con la
-/// config recargada y actualiza los textos que cambiaron.
-fn on_auto_tick() {
+/// Tick de 1 s de la ventana `win`: recoge el estado del motor, sincroniza las
+/// reglas con la config recargada y actualiza los textos que cambiaron.
+fn on_auto_tick(win: HWND) {
     let sync = with_state(|s| {
-        let a = s.panel.as_mut()?.auto.as_mut()?;
+        let a = by_hwnd(&mut s.panel, &mut s.settings, win)?.auto.as_mut()?;
         if let Some(st) = poll_status(a) {
             s.paused = st.paused;
         }
@@ -840,10 +1133,7 @@ fn on_auto_tick() {
     .flatten()
     .unwrap_or_default();
     for (check, detail, on) in sync {
-        // SAFETY: control vivo; BM_SETCHECK no notifica al padre.
-        unsafe {
-            send_msg(check, BM_SETCHECK, WPARAM(usize::from(on)), LPARAM(0));
-        }
+        set_check(check, on);
         set_grey(detail, !on);
     }
     refresh_auto_texts();
@@ -851,18 +1141,18 @@ fn on_auto_tick() {
 
 fn on_pause() {
     with_state(|s| {
-        let a = s.panel.as_mut()?.auto.as_mut()?;
-        let paused = !a.status.paused;
-        a.status.paused = paused;
+        let paused = !s.paused;
         s.paused = paused;
         let _ = s.events.send(if paused {
             Event::PauseAuto
         } else {
             Event::ResumeAuto
         });
-        // Descarta una respuesta vieja y pide una nueva (el motor atiende en orden).
-        request_status(a, &s.events);
-        Some(())
+        for a in autos(&mut s.panel, &mut s.settings) {
+            a.status.paused = paused;
+            // Descarta una respuesta vieja y pide una nueva (el motor atiende en orden).
+            request_status(a, &s.events);
+        }
     });
     refresh_auto_texts();
 }
@@ -882,54 +1172,64 @@ fn on_profile(index: usize) {
     });
 }
 
+/// Botón "Ajustes" del panel: abre la ventana y cierra el popup.
+fn on_settings_button() {
+    open_settings();
+    // Cierre diferido: el popup no se destruye dentro de su propio WM_COMMAND.
+    if let Some(host) = with_state(|s| s.hwnd) {
+        // SAFETY: PostMessageW es segura; falla sin efecto si la ventana ya no existe.
+        unsafe {
+            let _ = PostMessageW(Some(host), WM_UI_CLOSE_PANEL, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 fn on_rule(index: usize, check: HWND) {
     // SAFETY: `check` es el control que envió BN_CLICKED.
     let checked = unsafe { send_msg(check, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 != 0 };
     let job = with_state(|s| {
-        let name = s
-            .panel
-            .as_ref()?
-            .auto
-            .as_ref()?
-            .rules
-            .get(index)?
-            .name
-            .clone();
+        let name = states(&mut s.panel, &mut s.settings).find_map(|p| {
+            let r = p.auto.as_ref()?.rules.get(index)?;
+            (r.check == check).then(|| r.name.clone())
+        })?;
         Some((name, s.handle.clone()))
     })
     .flatten();
     let Some((name, handle)) = job else { return };
     match handle.set_rule_enabled(&name, checked) {
         Ok(()) => {
-            let detail = with_state(|s| {
-                let a = s.panel.as_mut()?.auto.as_mut()?;
-                a.cfg.set_enabled(&name, checked);
-                let r = a.rules.get_mut(index)?;
-                r.enabled = checked;
+            // La regla cambia en las dos ventanas (misma regla, mismo estado).
+            let touched = with_state(|s| {
+                let mut out = Vec::new();
+                for a in autos(&mut s.panel, &mut s.settings) {
+                    a.cfg.set_enabled(&name, checked);
+                    for r in a.rules.iter_mut().filter(|r| r.name == name) {
+                        r.enabled = checked;
+                        out.push((r.check, r.detail));
+                    }
+                }
                 let _ = s.events.send(Event::ConfigChanged);
-                Some(r.detail)
+                out
             })
-            .flatten();
-            if let Some(d) = detail {
+            .unwrap_or_default();
+            for (c, d) in touched {
+                if c != check {
+                    set_check(c, checked);
+                }
                 set_grey(d, !checked);
             }
             refresh_auto_texts();
         }
         Err(e) => {
             // No se pudo guardar: la casilla vuelve a su estado real.
-            // SAFETY: control vivo; BM_SETCHECK no notifica al padre.
-            unsafe {
-                send_msg(check, BM_SETCHECK, WPARAM(usize::from(!checked)), LPARAM(0));
-            }
+            set_check(check, !checked);
             handle.notify(&e);
         }
     }
 }
 
-fn paint_colors(hdc: HDC, hwnd_ctl: isize) -> Option<LRESULT> {
-    PAINT.with(|c| {
-        let c = c.try_borrow().ok()?;
-        let info = c.as_ref()?;
+fn paint_colors(win: HWND, hdc: HDC, hwnd_ctl: isize) -> Option<LRESULT> {
+    paint_read(win.0 as isize, |info| {
         let color = if info.disabled_hwnds.contains(&hwnd_ctl) {
             info.disabled
         } else {
@@ -940,7 +1240,7 @@ fn paint_colors(hdc: HDC, hwnd_ctl: isize) -> Option<LRESULT> {
             SetTextColor(hdc, COLORREF(color));
             SetBkColor(hdc, COLORREF(info.background));
         }
-        Some(LRESULT(info.brush.0 as isize))
+        LRESULT(info.brush.0 as isize)
     })
 }
 
@@ -950,10 +1250,24 @@ unsafe extern "system" fn panel_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    window_proc(Kind::Popup, hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn settings_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    window_proc(Kind::Settings, hwnd, msg, wparam, lparam)
+}
+
+/// `wndproc` común: los clics, sliders y toggles son los mismos para el panel
+/// y la ventana de ajustes; solo difieren el cierre y la pérdida de foco.
+fn window_proc(kind: Kind, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_ERASEBKGND => {
-            let brush = PAINT.with(|c| c.try_borrow().ok()?.as_ref().map(|i| i.brush));
-            if let Some(b) = brush {
+            if let Some(b) = paint_read(hwnd.0 as isize, |i| i.brush) {
                 let mut r = RECT::default();
                 // SAFETY: el HDC llega en wparam y `r` es local.
                 unsafe {
@@ -966,22 +1280,19 @@ unsafe extern "system" fn panel_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_PAINT => {
-            let border = PAINT.with(|c| {
-                c.try_borrow()
-                    .ok()?
-                    .as_ref()
-                    .map(|i| (i.border, i.separator))
-            });
+            let look = paint_read(hwnd.0 as isize, |i| (i.border, i.frame, i.separator));
             let mut ps = PAINTSTRUCT::default();
             // SAFETY: par BeginPaint/EndPaint con estructura local; el pincel
             // temporal se borra antes de salir.
             unsafe {
                 let hdc = BeginPaint(hwnd, &mut ps);
-                if let Some((color, separator)) = border {
-                    let mut r = RECT::default();
-                    let _ = GetClientRect(hwnd, &mut r);
+                if let Some((color, frame, separator)) = look {
                     let b = CreateSolidBrush(COLORREF(color));
-                    FrameRect(hdc, &r, b);
+                    if frame {
+                        let mut r = RECT::default();
+                        let _ = GetClientRect(hwnd, &mut r);
+                        FrameRect(hdc, &r, b);
+                    }
                     if let Some(sep) = separator {
                         FillRect(hdc, &sep, b);
                     }
@@ -992,7 +1303,7 @@ unsafe extern "system" fn panel_proc(
             LRESULT(0)
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
-            match paint_colors(HDC(wparam.0 as *mut _), lparam.0) {
+            match paint_colors(hwnd, HDC(wparam.0 as *mut _), lparam.0) {
                 Some(r) => r,
                 // SAFETY: reenvío estándar.
                 None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -1014,6 +1325,7 @@ unsafe extern "system" fn panel_proc(
                     ID_CHECK => on_check(HWND(lparam.0 as *mut _)),
                     ID_PAUSE => on_pause(),
                     ID_APPLY => on_apply(),
+                    ID_SETTINGS => on_settings_button(),
                     i if (ID_PROFILE_BASE..ID_PROFILE_BASE + MAX_PROFILES_SHOWN).contains(&i) => {
                         on_profile(i - ID_PROFILE_BASE)
                     }
@@ -1029,15 +1341,15 @@ unsafe extern "system" fn panel_proc(
             if wparam.0 == TIMER_FLUSH {
                 on_timer(hwnd);
             } else if wparam.0 == TIMER_AUTO {
-                on_auto_tick();
+                on_auto_tick(hwnd);
             }
             LRESULT(0)
         }
-        WM_ACTIVATE => {
+        WM_ACTIVATE if kind == Kind::Popup => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
                 // Cierre diferido: no se destruye la ventana dentro de su
                 // propio WM_ACTIVATE.
-                let host = PAINT.with(|c| c.try_borrow().ok()?.as_ref().map(|i| i.host));
+                let host = paint_read(hwnd.0 as isize, |i| i.host);
                 if let Some(h) = host {
                     // SAFETY: PostMessageW es segura; falla sin efecto si la
                     // ventana anfitriona ya no existe.
@@ -1052,6 +1364,16 @@ unsafe extern "system" fn panel_proc(
                 }
             }
             LRESULT(0)
+        }
+        // La X / Alt+F4 de la ventana de ajustes la oculta, nunca la destruye.
+        WM_CLOSE if kind == Kind::Settings => {
+            on_settings_close(hwnd);
+            LRESULT(0)
+        }
+        WM_SIZE if kind == Kind::Settings => {
+            on_settings_size(wparam);
+            // SAFETY: reenvío estándar.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         // SAFETY: reenvío estándar de mensajes no tratados.
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },

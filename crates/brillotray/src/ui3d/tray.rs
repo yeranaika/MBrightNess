@@ -37,6 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::icon::create_sun_icon;
 use super::model::{menu_entries, tooltip, MenuAction, MenuEntry};
+use super::window_state::WinState;
 use super::{panel, UiContext, UiError, UiHandle, UiMessage};
 
 /// Mensaje de devolución de llamada del icono.
@@ -66,6 +67,10 @@ pub(super) struct UiState {
     taskbar_created: u32,
     pub(super) paused: bool,
     pub(super) panel: Option<panel::PanelState>,
+    /// Ventana de ajustes independiente (T14): se crea una vez y se oculta.
+    pub(super) settings: Option<panel::PanelState>,
+    /// Ciclo de vida de la ventana de ajustes (lógica pura).
+    pub(super) settings_win: WinState,
     pub(super) last_close: Option<Instant>,
     /// Estado de "Mover juntos" (se conserva entre aperturas).
     pub(super) link_all: bool,
@@ -204,6 +209,7 @@ fn send(event: Event) {
 fn dispatch(action: MenuAction, anchor: (i32, i32)) {
     match action {
         MenuAction::OpenPanel => panel::open(anchor),
+        MenuAction::OpenSettings => panel::open_settings(),
         MenuAction::TogglePause => {
             let paused = with_state(|s| {
                 s.paused = !s.paused;
@@ -301,7 +307,7 @@ fn show_menu(hwnd: HWND, anchor: (i32, i32)) {
     }
 }
 
-fn cursor_pos() -> (i32, i32) {
+pub(super) fn cursor_pos() -> (i32, i32) {
     let mut p = POINT::default();
     // SAFETY: `p` es un POINT local válido.
     unsafe {
@@ -452,6 +458,8 @@ pub(super) fn run(ctx: UiContext) -> Result<(), UiError> {
                 taskbar_created,
                 paused: false,
                 panel: None,
+                settings: None,
+                settings_win: WinState::default(),
                 last_close: None,
                 link_all: false,
             });
@@ -476,8 +484,10 @@ pub(super) fn run(ctx: UiContext) -> Result<(), UiError> {
             DispatchMessageW(&msg);
         }
 
-        // Limpieza: panel, icono de bandeja, icono GDI y ventana.
+        // Limpieza: panel, ventana de ajustes (única vez que se destruye),
+        // icono de bandeja, icono GDI y ventana.
         panel::close();
+        panel::destroy_settings();
         ctx_handle.set_hwnd(0);
         let nid = notify_data(hwnd, None, "");
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);

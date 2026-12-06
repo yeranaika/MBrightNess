@@ -258,6 +258,7 @@ fn rf_08_clic_derecho_abre_el_menu_con_los_7_items() {
         etiquetas,
         [
             "Abrir panel",
+            "Ajustes",
             "Pausar automatización",
             "Aplicar reglas ahora",
             "Editar reglas",

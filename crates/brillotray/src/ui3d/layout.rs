@@ -159,6 +159,8 @@ pub struct PanelLayout {
     pub check: Rect,
     /// Sección "Automatización" (`None` si no se pidió).
     pub auto: Option<AutoRects>,
+    /// Botón "Ajustes" al pie (solo en el panel emergente, T14).
+    pub settings: Option<Rect>,
 }
 
 /// Calcula la disposición para `row_count` monitores a `dpi`, sin la sección
@@ -172,6 +174,17 @@ pub fn panel_layout(row_count: usize, dpi: u32) -> PanelLayout {
 /// Como [`panel_layout`], con la sección "Automatización" debajo de los
 /// controles de brillo cuando `auto` es `Some`.
 pub fn panel_layout_with(row_count: usize, dpi: u32, auto: Option<AutoSpec>) -> PanelLayout {
+    panel_layout_full(row_count, dpi, auto, false)
+}
+
+/// Como [`panel_layout_with`]; con `settings_button` agrega al pie un botón
+/// "Ajustes" de ancho completo (el panel emergente lo usa, la ventana no).
+pub fn panel_layout_full(
+    row_count: usize,
+    dpi: u32,
+    auto: Option<AutoSpec>,
+    settings_button: bool,
+) -> PanelLayout {
     let s = |v: i32| scale(v, dpi);
     let slots = row_count.max(1);
     let width = s(WIDTH);
@@ -197,12 +210,18 @@ pub fn panel_layout_with(row_count: usize, dpi: u32, auto: Option<AutoSpec>) -> 
         bottom = rects.bottom;
         rects.rects
     });
+    let settings = settings_button.then(|| {
+        let r = Rect::from_size(s(PAD), bottom + s(SECTION_GAP), inner_w, s(BTN_H));
+        bottom = r.bottom;
+        r
+    });
     PanelLayout {
         width,
         height: bottom + s(PAD),
         rows,
         check,
         auto,
+        settings,
     }
 }
 
@@ -520,6 +539,32 @@ mod tests {
         let completa = panel_layout_with(1, 96, spec(0, 2, 0));
         assert!(recortada.auto.as_ref().is_some_and(|a| a.more.is_some()));
         assert!(recortada.height > completa.height);
+    }
+
+    #[test]
+    fn boton_ajustes_al_pie_solo_si_se_pide() {
+        for dpi in [96, 144, 192] {
+            let sin = panel_layout_with(2, dpi, spec(2, 3, 0));
+            assert!(sin.settings.is_none());
+            assert_eq!(sin, panel_layout_full(2, dpi, spec(2, 3, 0), false));
+            let con = panel_layout_full(2, dpi, spec(2, 3, 0), true);
+            let Some(b) = con.settings else {
+                panic!("falta el botón Ajustes");
+            };
+            let last = con
+                .auto
+                .as_ref()
+                .and_then(|a| a.rules.last())
+                .map_or(0, |r| r.detail.bottom);
+            assert!(b.top > last, "el botón va bajo la última regla");
+            assert_eq!(b.height(), scale(BTN_H, dpi));
+            assert_eq!(con.height - b.bottom, scale(PAD, dpi));
+            assert!(con.height > sin.height);
+            assert_eq!(b.width(), scale(WIDTH - 2 * PAD, dpi));
+        }
+        // Sin sección de automatización también cuelga del "Mover juntos".
+        let l = panel_layout_full(1, 96, None, true);
+        assert!(l.settings.is_some_and(|b| b.top > l.check.bottom));
     }
 
     #[test]
