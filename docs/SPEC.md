@@ -691,3 +691,54 @@ esté activa (p. ej. "baja el brillo") sin tocar la GUI.
 - Prueba manual en Windows: con la app corriendo, `curl http://127.0.0.1:8765/salud`
   y `curl -X POST http://127.0.0.1:8765/brillo -d "{\"valor\":40}"` desde una
   terminal; verificar que el brillo cambia y que la app sigue viva.
+
+---
+
+## Extensión T17 — Ajustes simplificado, borrado de reglas y reloj digital (pedido del usuario, 2026-12-06)
+
+### Por qué
+El usuario quiere: (1) poder **eliminar** automatizaciones ya creadas, (2) elegir
+la hora con un **reloj digital** en vez de escribirla, (3) una ventana de Ajustes
+**que solo tenga la lista de automatizaciones y el formulario** (sin el resto de
+controles), y (4) que la parte visual **no consuma recursos** (la app se abre y
+cierra a decisión del usuario; no es un servicio permanente).
+
+### Qué
+1. **Eliminar reglas**:
+   - Botón **Eliminar** en cada fila de la lista de automatizaciones, con
+     confirmación ("¿Eliminar la regla 'X'? Sí / No").
+   - `config_write.rs`: `eliminar_regla(toml, nombre) -> Result<String, String>`
+     que quita SOLO el bloque `[[regla]]` con ese nombre, sin reformatear el resto;
+     respaldo `.bak`; si el resultado no parsea, error y archivo intacto.
+   - Tras eliminar: reload y la fila desaparece.
+   - **Regla protegida**: `nombre = "inactividad"` (viene del ejemplo) también se
+     puede eliminar — ninguna está exenta.
+2. **Reloj digital** en el formulario "Nueva regla": los campos "desde" y "hasta"
+   dejan de ser texto libre y pasan a un **selector digital HH:MM** con dígitos
+   grandes y botones ↑/↓ por hora y por minuto (minuto paso 5), más doble clic en
+   el dígito para escribir. Lógica pura en `ui3d` (testeable en Linux) con tests.
+3. **Ventana de Ajustes solo de automatización**: quitar de `Kind::Settings` los
+   controles de monitores (sliders/trackbars) y cualquier otra opción; quedan
+   EXCLUSIVAMENTE: **lista de automatizaciones + formulario nueva regla + botón
+   eliminar**. El panel popup (manual) no cambia.
+4. **Rendimiento**:
+   - Sin repintado continuo: repintar solo cuando el estado cambia o cada ≥1000 ms
+     como máximo (usar el throttle existente); en idle, CPU prácticamente 0.
+   - La ventana de Ajustes, al ocultarse, libera el repaint (no seguir corriendo
+     el timer de la ventana oculta).
+   - La app **no es un servicio**: arranque manual; `Salir` (bandeja) termina el
+     proceso por completo; autoarranque SOLO si `autoarranque = true` en config
+     (default `false`). Documentarlo en LEEME.
+
+### Fuera de alcance
+- Editar reglas existentes (sigue siendo solo crear/eliminar).
+- Cambios en la API REST (T16) o en el motor.
+
+### Aceptación
+- `fmt`/`clippy -D warnings -D unwrap/expect`/`test`/`check windows` en verde.
+- Tests: `eliminar_regla` (quita el bloque correcto, respeta las demás, respaldo,
+  error sin tocar el archivo), selector de reloj (paso de hora/minuto, límites
+  00:00–23:59, redondeo a 5 min), y que la lista de IDs de la ventana Settings ya
+  no incluye los de monitores.
+- Prueba manual: eliminar una regla verla desaparecer; elegir hora con el reloj;
+  la ventana de Ajustes muestra solo automatizaciones; CPU idle ~0 %.
