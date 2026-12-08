@@ -742,3 +742,89 @@ cierra a decisión del usuario; no es un servicio permanente).
   no incluye los de monitores.
 - Prueba manual: eliminar una regla verla desaparecer; elegir hora con el reloj;
   la ventana de Ajustes muestra solo automatizaciones; CPU idle ~0 %.
+
+---
+
+## Extensión T18 — Icono y renombre a MBrightNess (repo público)
+
+El usuario mandó a renombrar la app y a darle icono propio, porque el
+repositorio va a quedar **público**.
+
+- **Icono**: `crates/brillotray/res/icono.ico` — sol dorado con 12 rayos sobre
+  placa oscura redondeada, generada en 7 tamaños (16, 24, 32, 48, 64, 128, 256).
+  **NO regenerar ni tocar el archivo**: ya fue producido por el orquestador y
+  `build.rs` lo embebe tal cual.
+- **Renombre visible**: todo lo que el usuario lee pasa a ser `MBrightNess`:
+  título de la ventana de Ajustes, tooltip y menú de la bandeja, mensajes de
+  log, `LEEME.txt`, `config-ejemplo.toml` y el binario (`MBrightNess.exe`).
+- **Se mantienen** (son internos y renombrarlos rompe el workspace):
+  nombres de crates (`brillotray`, `brillo-core`, `brillo-ui`), rutas de
+  `%APPDATA%\BrilloTray` y los comandos `--json` (mismos nombres de comando).
+- El binario nuevo es `MBrightNess.exe`; el despliegue debe **borrar**
+  `brillotray.exe` viejo en la carpeta de destino.
+- README/docs del repo: el título y la descripción usan `MBrightNess`.
+
+## Extensión T19 — Línea temporal de automatizaciones
+
+La configuración actual es un formulario de campos sueltos; el usuario pide
+configurar sobre **una línea temporal con marcas**, más fácil de leer.
+
+- En la ventana de Ajustes, **bajo "Nueva regla"**, va una línea horizontal de
+  `00:00` a `24:00`:
+  - reglas de hora en la línea como **marcas** (pin) en su posición;
+  - si la regla tiene par `"X (fuera)"`, se dibuja una **banda** entre `desde`
+    y `hasta` (cruza la medianoche si `hasta < desde`);
+  - ticks cada hora, etiquetas cada 3 h (`00 03 06 … 24`);
+  - **click en la línea** → abre el formulario con esa hora precargada;
+  - **arrastrar una marca** → cambia la hora de esa regla al soltar;
+  - **hover** → caja de texto con nombre, hora y brillo;
+  - leyenda con el estado de cada regla (activa / deshabilitada / fuera de rango).
+- La lógica (hora↔posición, banda, detección de marca bajo el cursor, clamps)
+  va en un módulo **puro** `ui3d/timeline.rs` **sin Win32**, con tests
+  unitarios; el glue Win32 es delgado.
+- Repaint **solo cuando cambia algo** (mismo mecanismo de invalidación de T17).
+- Sin dependencias nuevas.
+
+## Extensión T20 — Tema configurable (fondo, texto y botones)
+
+- Nuevo bloque opcional en `config.toml`:
+  ```toml
+  [tema]
+  fondo = "#0F1115"      # fondo de ventanas
+  texto = "#E5E7EB"      # color de las letras
+  acento = "#3B82F6"     # marcas, progreso, foco
+  boton_fondo = "#3B82F6"
+  boton_texto = "#FFFFFF"
+  borde = "#333941"
+  ```
+- Todos opcionales: si falta o es inválido se usa el valor por defecto actual
+  (los colores de hoy). Parseo estricto de `#RRGGBB`; `#RGB` y valores fuera
+  de rango → default + aviso en log, nunca pánico.
+- En Ajustes, sección **"Apariencia"**: muestras de color (swatch) + campo
+  hexadecimal para cada uno, y botón **"Tema por defecto"**. Al guardar se
+  reescribe solo el bloque `[tema]` (con respaldo `.bak`) y la ventana se
+  repinta al instante.
+- El tema se aplica al panel, a Ajustes y a los cuadros de confirmación. El
+  icono de bandeja (sol) no cambia.
+- Tests: defaults, parseo, valores inválidos, guardado y recarga.
+
+## Extensión T21 — API protegida con clave en `.env` (repo público)
+
+El repo será público, así que el control por API no puede quedar abierto.
+
+- **`.env.example`** commiteado (con la variable explicada) y **`.env` en
+  `.gitignore`** (nunca se sube).
+- Variable: `MBRIGHTNESS_API_KEY`.
+- La API REST **exige** la clave en cada petición:
+  cabecera `X-Api-Key: <valor>` o `Authorization: Bearer <valor>`.
+  - Sin clave, con clave vacía o distinta → `401`
+    `{"ok":false,"code":3,"error":"falta o no coincide MBRIGHTNESS_API_KEY"}`.
+  - Sin `.env`/variable → la API queda **cerrada** (fail-closed) y lo registra
+    en el log una sola vez al arrancar.
+- Dónde se busca: `%MBRIGHTNESS_ENV%` → `.env` junto al exe →
+  `%APPDATA%\BrilloTray\.env`. Primera coincidencia gana.
+- El **CLI** (`MBrightNess.exe --json …`) y el panel usan la misma búsqueda,
+  así el usuario no tiene que pegar la clave a mano.
+- La ventana de Ajustes habla en proceso (no pasa por HTTP): sin cambios.
+- Tests: 401 sin clave, 401 con clave mala, 200 con clave buena, orden de
+  búsqueda del `.env`.
