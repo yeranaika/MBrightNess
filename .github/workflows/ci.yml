@@ -49,7 +49,7 @@ jobs:
       - name: Verificar tamaño del .exe (RNF-01, máx 3 MB)
         shell: pwsh
         run: |
-          $exe = "target/x86_64-pc-windows-msvc/release/brillotray.exe"
+          $exe = "target/x86_64-pc-windows-msvc/release/MBrightNess.exe"
           if (-not (Test-Path $exe)) {
             Write-Error "No se encontró $exe"
             exit 1
@@ -57,14 +57,14 @@ jobs:
           $bytes = (Get-Item $exe).Length
           $mb = [math]::Round($bytes / 1MB, 3)
           $limite = 3MB
-          Write-Host "brillotray.exe: $bytes bytes ($mb MB); límite: $limite bytes (3 MB)"
+          Write-Host "MBrightNess.exe: $bytes bytes ($mb MB); límite: $limite bytes (3 MB)"
           if ($bytes -gt $limite) {
-            Write-Host "::error::RNF-01 incumplido: brillotray.exe pesa $mb MB y el máximo es 3 MB"
+            Write-Host "::error::RNF-01 incumplido: MBrightNess.exe pesa $mb MB y el máximo es 3 MB"
             exit 1
           }
       - name: Subir artefacto
         uses: actions/upload-artifact@v4
         with:
           name: brillotray-x86_64-pc-windows-msvc
-          path: target/x86_64-pc-windows-msvc/release/brillotray.exe
+          path: target/x86_64-pc-windows-msvc/release/MBrightNess.exe
           if-no-files-found: error
