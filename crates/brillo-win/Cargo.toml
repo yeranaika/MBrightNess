@@ -1,6 +1,6 @@
 [package]
 name = "brillo-win"
-description = "Parte solo-Windows de BrilloTray: DDC/CI, eventos del sistema, named pipe, registro."
+description = "Parte solo-Windows de MBrightNess: DDC/CI, eventos del sistema, named pipe, registro."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

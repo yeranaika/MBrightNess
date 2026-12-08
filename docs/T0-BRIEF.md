@@ -1,4 +1,4 @@
-# T0 — Esqueleto y contratos (BrilloTray)
+# T0 — Esqueleto y contratos (MBrightNess)
 
 ## Contexto verificado
 - Repo NUEVO y vacío: `/home/yera/brillotray` (solo existe `docs/SPEC.md`, la especificación completa pegada allí).

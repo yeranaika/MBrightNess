@@ -1,4 +1,4 @@
-//! Binario de BrilloTray: sin argumentos arranca el modo bandeja; con
+//! Binario de MBrightNess: sin argumentos arranca el modo bandeja; con
 //! argumentos (`list`, `set`, `--json`, …) actúa como CLI (RF-17).
 
 mod app;

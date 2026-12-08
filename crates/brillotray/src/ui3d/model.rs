@@ -121,7 +121,7 @@ pub fn monitor_label(m: &MonitorInfo) -> String {
 
 /// Tooltip del icono con el brillo actual de cada monitor (RF-06 / T7).
 pub fn tooltip(monitors: &[MonitorInfo]) -> String {
-    let mut text = String::from("BrilloTray");
+    let mut text = String::from("MBrightNess");
     if monitors.is_empty() {
         text.push_str(" — sin monitores");
     } else {
@@ -406,10 +406,10 @@ mod tests {
 
     #[test]
     fn tooltip_muestra_brillo_actual() {
-        assert_eq!(tooltip(&dos()), "BrilloTray — 1: 80 % · 2: 40 %");
-        assert_eq!(tooltip(&[]), "BrilloTray — sin monitores");
+        assert_eq!(tooltip(&dos()), "MBrightNess — 1: 80 % · 2: 40 %");
+        assert_eq!(tooltip(&[]), "MBrightNess — sin monitores");
         let t = tooltip(&[mon(1, None, false, None), mon(2, None, true, None)]);
-        assert_eq!(t, "BrilloTray — 1: sin DDC/CI · 2: ?");
+        assert_eq!(t, "MBrightNess — 1: sin DDC/CI · 2: ?");
     }
 
     #[test]

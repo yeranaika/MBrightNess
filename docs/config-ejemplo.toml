@@ -9,7 +9,7 @@ manual_override = "hasta_siguiente_regla"   # o "minutos:60" o "nunca"
 subir = "Ctrl+Alt+Up"
 bajar = "Ctrl+Alt+Down"
 
-[monitores]                 # alias = ID estable (sale de: brillotray list)
+[monitores]                 # alias = ID estable (sale de: MBrightNess list)
 principal  = "SAM-7123-DP1"
 secundario = "GSM-5B7F-HDMI1"
 

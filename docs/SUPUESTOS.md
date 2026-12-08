@@ -1,4 +1,4 @@
-# BrilloTray — Supuestos verificados en T0
+# MBrightNess — Supuestos verificados en T0
 
 > [!DONE]
 > **Visto bueno del orquestador/usuario: 2026-12-05** — se aprueban los 4 supuestos

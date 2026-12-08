@@ -1,6 +1,6 @@
 [package]
 name = "brillo-ui"
-description = "Interfaz solo-Windows de BrilloTray: icono de bandeja, menú y panel."
+description = "Interfaz solo-Windows de MBrightNess: icono de bandeja, menú y panel."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -106,7 +106,9 @@ fn app_channel() -> impl IpcChannel {
 /// Modo bandeja: solo existe en Windows.
 #[cfg(not(windows))]
 pub fn run_tray() -> i32 {
-    eprintln!("BrilloTray: la bandeja solo existe en Windows; usa un comando (brillotray --help).");
+    eprintln!(
+        "MBrightNess: la bandeja solo existe en Windows; usa un comando (MBrightNess --help)."
+    );
     1
 }
 
@@ -199,7 +201,7 @@ mod tray_mode {
             .map(Arc::new);
         let sink: LogSink = logger.clone().map(logger_sink).unwrap_or_else(null_sink);
         install_panic_hook(sink.clone());
-        sink(Level::Info, "BrilloTray arrancando");
+        sink(Level::Info, "MBrightNess arrancando");
 
         // RF-21: una sola instancia; la segunda pide mostrar el panel y sale.
         let _single = match SingleInstance::acquire() {
@@ -475,7 +477,7 @@ mod tray_mode {
 
         // Cierre ordenado: el motor termina con Quit, al soltar sus comandos el
         // trabajador escribe lo pendiente y termina.
-        sink(Level::Info, "BrilloTray cerrando");
+        sink(Level::Info, "MBrightNess cerrando");
         let _ = ev_tx.send(Event::Quit);
         if engine.join().is_err() {
             sink(Level::Error, "el hilo motor terminó con pánico");

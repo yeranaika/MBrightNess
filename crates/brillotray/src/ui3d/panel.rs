@@ -88,7 +88,7 @@ const LIMIT_DIAS: usize = 40;
 /// Horas iniciales de los relojes (desde, hasta).
 const CLOCK_DEFAULTS: [(u16, u16); ids::CLOCKS] = [(8, 0), (20, 0)];
 /// Título de la ventana de ajustes.
-const SETTINGS_TITLE: PCWSTR = w!("BrilloTray — Ajustes");
+const SETTINGS_TITLE: PCWSTR = w!("MBrightNess — Ajustes");
 /// `WM_SIZE`: la ventana quedó minimizada.
 const SIZE_MINIMIZED: usize = 1;
 
@@ -391,14 +391,14 @@ fn register_class(kind: Kind) {
                     cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                     lpfnWndProc: Some(panel_proc),
                     hInstance: module.into(),
-                    lpszClassName: w!("BrilloTrayPanel"),
+                    lpszClassName: w!("MBrightNessPanel"),
                     ..Default::default()
                 },
                 Kind::Settings => WNDCLASSEXW {
                     cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                     lpfnWndProc: Some(settings_proc),
                     hInstance: module.into(),
-                    lpszClassName: w!("BrilloTraySettings"),
+                    lpszClassName: w!("MBrightNessSettings"),
                     hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                     ..Default::default()
                 },
@@ -477,8 +477,8 @@ fn build_window(kind: Kind, anchor: (i32, i32)) -> Option<PanelState> {
                 );
                 CreateWindowExW(
                     WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-                    w!("BrilloTrayPanel"),
-                    w!("BrilloTray"),
+                    w!("MBrightNessPanel"),
+                    w!("MBrightNess"),
                     WS_POPUP | WS_CLIPCHILDREN,
                     pos.0,
                     pos.1,
@@ -507,7 +507,7 @@ fn build_window(kind: Kind, anchor: (i32, i32)) -> Option<PanelState> {
                 let y = work.top + ((work.height() - wh) / 2).max(0);
                 CreateWindowExW(
                     WINDOW_EX_STYLE(0),
-                    w!("BrilloTraySettings"),
+                    w!("MBrightNessSettings"),
                     SETTINGS_TITLE,
                     style,
                     x,
@@ -1554,7 +1554,7 @@ fn on_delete_rule(index: usize) {
     let text = wide(&format!(
         "¿Eliminar la regla '{name}'?\n\nSe guarda un respaldo en config.toml.bak."
     ));
-    let caption = wide("BrilloTray — Eliminar regla");
+    let caption = wide("MBrightNess — Eliminar regla");
     // SAFETY: los búferes están terminados en NUL y viven durante la llamada;
     // `win` es la ventana de ajustes y el estado no está prestado (el bucle
     // modal puede despachar mensajes de esta misma ventana).
