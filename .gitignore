@@ -1,2 +1,6 @@
 /target
 /.worktrees/
+# Clave de la API (T21): nunca se sube; la plantilla es .env.example.
+/.env
+.env
+!.env.example

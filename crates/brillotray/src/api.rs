@@ -17,6 +17,10 @@
 //! | POST | `/brillo` | `{"valor":40}` o `{"todos":40,"principal":30}` |
 //! | POST | `/pausar`, `/reanudar`, `/aplicar` | — |
 //! | POST | `/regla`, `/perfil` | `{"nombre":"noche"}` |
+//!
+//! Toda petición exige la clave `MBRIGHTNESS_API_KEY` (T21) en la cabecera
+//! `X-Api-Key` o `Authorization: Bearer`; sin clave configurada la API queda
+//! cerrada (fail-closed). Véase [`crate::apikey`].
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -26,6 +30,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::apikey;
 use brillo_core::config::Api;
 use brillo_core::engine::Event;
 use brillo_core::ipc::{
@@ -153,6 +158,7 @@ fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -356,6 +362,38 @@ fn forbidden_reason(req: &HttpRequest) -> Option<&'static str> {
     }
 }
 
+/// Mensaje del `401` (T21).
+const AUTH_ERROR: &str = "falta o no coincide MBRIGHTNESS_API_KEY";
+
+/// Clave que manda el cliente: `X-Api-Key` o `Authorization: Bearer`.
+fn presented_key(req: &HttpRequest) -> Option<&str> {
+    req.header("x-api-key").or_else(|| {
+        let auth = req.header("authorization")?;
+        let (scheme, token) = auth.split_once(' ')?;
+        scheme
+            .eq_ignore_ascii_case("bearer")
+            .then_some(token.trim())
+    })
+}
+
+/// Comprueba la clave (T21). `None` = autorizada; `Some` = respuesta `401`.
+/// Con `expected == None` (sin clave configurada) rechaza todo: fail-closed.
+pub fn authorize(req: &HttpRequest, expected: Option<&str>) -> Option<HttpResponse> {
+    let ok = match (expected, presented_key(req)) {
+        (Some(expected), Some(given)) => apikey::keys_match(expected, given),
+        _ => false,
+    };
+    if ok {
+        None
+    } else {
+        // Código 3 de la CLI, tal y como fija la SPEC.
+        Some(HttpResponse::from_ipc_with(
+            401,
+            &IpcResponse::error(CODE_DDC_FAILURE, AUTH_ERROR),
+        ))
+    }
+}
+
 /// Resuelve una petición ya interpretada contra el motor (`dispatch`).
 pub fn route(req: &HttpRequest, dispatch: &dyn Fn(IpcRequest) -> IpcResponse) -> HttpResponse {
     let (allowed, simple): (&str, Option<IpcRequest>) = match req.path.as_str() {
@@ -447,7 +485,7 @@ fn write_response(stream: &mut TcpStream, resp: &HttpResponse) {
     let _ = stream.shutdown(std::net::Shutdown::Both);
 }
 
-fn handle_connection(stream: TcpStream, dispatch: &Dispatch, log: &LogSink) {
+fn handle_connection(stream: TcpStream, dispatch: &Dispatch, log: &LogSink, key: Option<&str>) {
     let mut stream = stream;
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
@@ -458,7 +496,7 @@ fn handle_connection(stream: TcpStream, dispatch: &Dispatch, log: &LogSink) {
             deadline: Instant::now() + REQUEST_DEADLINE,
         };
         match read_request(&mut BufReader::new(reader)) {
-            Ok(req) => route(&req, &|r| dispatch(r)),
+            Ok(req) => authorize(&req, key).unwrap_or_else(|| route(&req, &|r| dispatch(r))),
             Err(e) => {
                 log(
                     Level::Debug,
@@ -471,7 +509,13 @@ fn handle_connection(stream: TcpStream, dispatch: &Dispatch, log: &LogSink) {
     write_response(&mut stream, &response);
 }
 
-fn accept_loop(listener: &TcpListener, stop: &AtomicBool, dispatch: &Dispatch, log: &LogSink) {
+fn accept_loop(
+    listener: &TcpListener,
+    stop: &AtomicBool,
+    dispatch: &Dispatch,
+    log: &LogSink,
+    key: &Arc<Option<String>>,
+) {
     let active = Arc::new(AtomicUsize::new(0));
     while !stop.load(Ordering::SeqCst) {
         let (stream, peer) = match listener.accept() {
@@ -497,12 +541,12 @@ fn accept_loop(listener: &TcpListener, stop: &AtomicBool, dispatch: &Dispatch, l
             continue;
         }
         let guard = ConnGuard(Arc::clone(&active));
-        let (dispatch, conn_log) = (Arc::clone(dispatch), Arc::clone(log));
+        let (dispatch, conn_log, key) = (Arc::clone(dispatch), Arc::clone(log), Arc::clone(key));
         let spawned = thread::Builder::new()
             .name("brillo-api-conn".into())
             .spawn(move || {
                 let _guard = guard;
-                handle_connection(stream, &dispatch, &conn_log);
+                handle_connection(stream, &dispatch, &conn_log, key.as_deref());
             });
         if let Err(e) = spawned {
             log(Level::Error, &format!("API: no se pudo crear el hilo: {e}"));
@@ -544,8 +588,20 @@ impl ApiServer {
         ApiServer::start_with(cfg, dispatch, log)
     }
 
-    /// Como [`ApiServer::start`] con un `dispatch` propio (pruebas).
+    /// Como [`ApiServer::start`] con un `dispatch` propio (pruebas). La clave
+    /// se busca con [`apikey::find_api_key`].
     pub fn start_with(cfg: &Api, dispatch: Dispatch, log: LogSink) -> Option<ApiServer> {
+        ApiServer::start_with_key(cfg, dispatch, log, apikey::find_api_key())
+    }
+
+    /// Como [`ApiServer::start_with`] con la clave ya resuelta. `None` deja la
+    /// API cerrada (todo `401`) y lo registra una sola vez.
+    pub fn start_with_key(
+        cfg: &Api,
+        dispatch: Dispatch,
+        log: LogSink,
+        key: Option<String>,
+    ) -> Option<ApiServer> {
         if !cfg.habilitada {
             log(Level::Info, "API local deshabilitada en la config");
             return None;
@@ -574,10 +630,21 @@ impl ApiServer {
             log(Level::Warn, &format!("API local apagada: {e}"));
             return None;
         }
+        if key.is_none() {
+            log(
+                Level::Warn,
+                &format!(
+                    "API local cerrada: falta {} (variable de entorno o .env); \
+                     toda petición recibirá 401",
+                    apikey::KEY_VAR
+                ),
+            );
+        }
+        let key = Arc::new(key);
         let stop = Arc::new(AtomicBool::new(false));
         let thread = thread::Builder::new().name("brillo-api".into()).spawn({
             let (stop, log) = (Arc::clone(&stop), Arc::clone(&log));
-            move || accept_loop(&listener, &stop, &dispatch, &log)
+            move || accept_loop(&listener, &stop, &dispatch, &log, &key)
         });
         match thread {
             Ok(handle) => {
@@ -985,7 +1052,20 @@ mod tests {
 
     // --- servidor con sockets reales (solo loopback) ---
 
+    const TEST_KEY: &str = "clave-de-prueba";
+
+    /// Petición con la clave buena: la inserta tras la línea de petición.
     fn http(port: u16, raw: &[u8]) -> String {
+        let text = String::from_utf8_lossy(raw);
+        let authed = match text.split_once("\r\n") {
+            Some((first, rest)) => format!("{first}\r\nX-Api-Key: {TEST_KEY}\r\n{rest}"),
+            None => text.into_owned(),
+        };
+        http_raw(port, authed.as_bytes())
+    }
+
+    /// Petición tal cual, sin tocar cabeceras.
+    fn http_raw(port: u16, raw: &[u8]) -> String {
         let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         s.write_all(raw).unwrap();
@@ -999,7 +1079,115 @@ mod tests {
             habilitada: true,
             puerto,
         };
-        ApiServer::start_with(&cfg, m.dispatch(), null_sink()).unwrap()
+        ApiServer::start_with_key(&cfg, m.dispatch(), null_sink(), Some(TEST_KEY.into())).unwrap()
+    }
+
+    // --- clave de la API (T21) ---
+
+    fn with_header(mut r: HttpRequest, name: &str, value: &str) -> HttpRequest {
+        r.headers.push((name.into(), value.into()));
+        r
+    }
+
+    #[test]
+    fn autoriza_con_x_api_key_o_bearer() {
+        let base = req("GET", "/estado", "");
+        assert!(authorize(&with_header(base.clone(), "x-api-key", "k1"), Some("k1")).is_none());
+        assert!(authorize(
+            &with_header(base.clone(), "authorization", "Bearer k1"),
+            Some("k1")
+        )
+        .is_none());
+        assert!(authorize(
+            &with_header(base, "authorization", "bearer  k1 "),
+            Some("k1")
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn sin_clave_o_mala_da_401_con_el_cuerpo_de_la_spec() {
+        let base = req("GET", "/estado", "");
+        let casos = [
+            base.clone(),
+            with_header(base.clone(), "x-api-key", ""),
+            with_header(base.clone(), "x-api-key", "otra"),
+            with_header(base.clone(), "authorization", "Bearer otra"),
+            with_header(base.clone(), "authorization", "Basic k1"),
+            with_header(base, "authorization", "k1"),
+        ];
+        for r in casos {
+            let resp = authorize(&r, Some("k1")).expect("debe rechazar");
+            assert_eq!(resp.status, 401);
+            let v: Value = serde_json::from_str(&resp.body).unwrap();
+            assert_eq!(v["ok"], false);
+            assert_eq!(v["code"], 3);
+            assert_eq!(v["error"], "falta o no coincide MBRIGHTNESS_API_KEY");
+        }
+    }
+
+    #[test]
+    fn sin_clave_configurada_la_api_esta_cerrada() {
+        // Ni siquiera una clave vacía coincide.
+        let r = with_header(req("GET", "/salud", ""), "x-api-key", "");
+        assert_eq!(authorize(&r, None).unwrap().status, 401);
+        assert_eq!(authorize(&r, Some("")).unwrap().status, 401);
+        let r = with_header(req("GET", "/salud", ""), "x-api-key", "cualquiera");
+        assert_eq!(authorize(&r, None).unwrap().status, 401);
+    }
+
+    #[test]
+    fn servidor_401_sin_clave_401_mala_y_200_buena() {
+        let m = Mock::default();
+        let server = start_mock(0, &m);
+        let port = server.port();
+        let out = http_raw(port, b"POST /pausar HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(out.starts_with("HTTP/1.1 401 Unauthorized"), "{out}");
+        assert!(
+            out.contains("falta o no coincide MBRIGHTNESS_API_KEY"),
+            "{out}"
+        );
+        let out = http_raw(
+            port,
+            b"POST /pausar HTTP/1.1\r\nAuthorization: Bearer mala\r\n\r\n",
+        );
+        assert!(out.starts_with("HTTP/1.1 401"), "{out}");
+        // Incluso rutas inexistentes: sin clave no se revela nada.
+        assert!(http_raw(port, b"GET /nada HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 401"));
+        assert!(m.requests().is_empty(), "el motor no debe ver nada");
+        let out = http_raw(
+            port,
+            format!("POST /pausar HTTP/1.1\r\nAuthorization: Bearer {TEST_KEY}\r\n\r\n").as_bytes(),
+        );
+        assert!(out.starts_with("HTTP/1.1 200 OK"), "{out}");
+        assert_eq!(m.requests(), vec![IpcRequest::Pause]);
+    }
+
+    #[test]
+    fn servidor_sin_clave_configurada_rechaza_todo_y_avisa_una_vez() {
+        let logs: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink: LogSink = {
+            let logs = Arc::clone(&logs);
+            Arc::new(move |_, msg: &str| logs.lock().unwrap().push(msg.to_string()))
+        };
+        let cfg = Api {
+            habilitada: true,
+            puerto: 0,
+        };
+        let m = Mock::default();
+        let server = ApiServer::start_with_key(&cfg, m.dispatch(), sink, None).unwrap();
+        for _ in 0..3 {
+            let out = http(server.port(), b"GET /salud HTTP/1.1\r\n\r\n");
+            assert!(out.starts_with("HTTP/1.1 401"), "{out}");
+        }
+        let avisos = logs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains("MBRIGHTNESS_API_KEY"))
+            .count();
+        assert_eq!(avisos, 1);
+        assert!(m.requests().is_empty());
     }
 
     #[test]
