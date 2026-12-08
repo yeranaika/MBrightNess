@@ -185,7 +185,7 @@ fn show_pending_notices() {
         let mut nid = notify_data(hwnd, icon, "");
         nid.uFlags = NIF_INFO;
         nid.dwInfoFlags = NIIF_WARNING;
-        for (dst, src) in nid.szInfoTitle.iter_mut().zip("BrilloTray".encode_utf16()) {
+        for (dst, src) in nid.szInfoTitle.iter_mut().zip("MBrightNess".encode_utf16()) {
             *dst = src;
         }
         for (dst, src) in nid.szInfo.iter_mut().zip(text.encode_utf16()) {
@@ -419,7 +419,7 @@ pub(super) fn run(ctx: UiContext) -> Result<(), UiError> {
         });
 
         let module = GetModuleHandleW(None).map_err(|e| UiError(e.to_string()))?;
-        let class = w!("BrilloTrayHost");
+        let class = w!("MBrightNessHost");
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(host_proc),
@@ -435,7 +435,7 @@ pub(super) fn run(ctx: UiContext) -> Result<(), UiError> {
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             class,
-            w!("BrilloTray"),
+            w!("MBrightNess"),
             WS_POPUP,
             0,
             0,

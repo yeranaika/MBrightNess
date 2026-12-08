@@ -1,4 +1,4 @@
-//! Parte solo-Windows de BrilloTray: backend DDC/CI, IDs estables, eventos
+//! Parte solo-Windows de MBrightNess: backend DDC/CI, IDs estables, eventos
 //! del sistema, atajos, named pipe, autoarranque e instancia única.
 //!
 //! En T0 este crate solo tenía el probe del supuesto 1; T4 agregó [`ddc`] e

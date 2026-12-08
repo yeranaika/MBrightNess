@@ -1,4 +1,4 @@
-//! CLI de BrilloTray (RF-17, RF-18, RF-19): `list`, `get`, `set`, `apply`,
+//! CLI de MBrightNess (RF-17, RF-18, RF-19): `list`, `get`, `set`, `apply`,
 //! `pause`, `resume`, `reload`, `status` y `rule <nombre>`, con `--json`.
 //!
 //! [`run`] intenta hablar con la instancia en ejecución por la named pipe
@@ -17,7 +17,7 @@ use serde_json::Value;
 
 /// Texto de ayuda de la CLI.
 pub const USAGE: &str = "\
-Uso: brillotray [--json] <comando> [argumentos]
+Uso: MBrightNess [--json] <comando> [argumentos]
 
 Comandos:
   list                    lista los monitores
@@ -29,7 +29,7 @@ Comandos:
   status                  estado de la app
   rule <nombre>           ejecuta una regla
 
-Destino: todos, un número (1..n) o un alias.  Ejemplo: brillotray set principal=40
+Destino: todos, un número (1..n) o un alias.  Ejemplo: MBrightNess set principal=40
 Códigos de salida: 0 ok, 1 uso incorrecto, 2 monitor no encontrado,
   3 fallo DDC, 4 error de config, 5 app no responde.
 ";
@@ -160,7 +160,7 @@ fn render(resp: &IpcResponse, json: bool, usage: bool, out: &mut dyn Write, err:
         (Some(msg), _) => {
             let _ = writeln!(err, "error: {msg}");
             if usage {
-                let _ = writeln!(err, "Use 'brillotray --help' para ver los comandos.");
+                let _ = writeln!(err, "Use 'MBrightNess --help' para ver los comandos.");
             }
         }
         (None, true) if text.is_empty() => {

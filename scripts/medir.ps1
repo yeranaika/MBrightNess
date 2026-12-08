@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Mide RNF-01 a RNF-06 y RNF-10 de BrilloTray en Windows (nivel 4 del plan de pruebas).
+  Mide RNF-01 a RNF-06 y RNF-10 de MBrightNess en Windows (nivel 4 del plan de pruebas).
 
 .DESCRIPTION
   Arranca la app, espera 30 s, toma 120 muestras (RAM, CPU, handles) cada 5 s,
@@ -9,7 +9,7 @@
   completa (y un JSON) se guarda en -Salida para pegarla en docs/PRUEBAS-HARDWARE.md.
 
 .PARAMETER Exe
-  Ruta al brillotray.exe release.
+  Ruta al MBrightNess.exe release.
 .PARAMETER Muestras
   Cantidad de muestras en reposo (por defecto 120).
 .PARAMETER Intervalo
@@ -22,11 +22,11 @@
   Carpeta donde se escriben resultados-medicion.txt y .json.
 
 .EXAMPLE
-  .\scripts\medir.ps1 -Exe .\target\release\brillotray.exe
+  .\scripts\medir.ps1 -Exe .\target\release\MBrightNess.exe
 #>
 [CmdletBinding()]
 param(
-    [string]$Exe = ".\target\release\brillotray.exe",
+    [string]$Exe = ".\target\release\MBrightNess.exe",
     [int]$Muestras = 120,
     [int]$Intervalo = 5,
     [int]$Espera = 30,
@@ -138,7 +138,7 @@ Write-Host $tabla
 
 $txt = Join-Path $Salida "resultados-medicion.txt"
 $json = Join-Path $Salida "resultados-medicion.json"
-$cabecera = "BrilloTray - medición $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') en $env:COMPUTERNAME`n"
+$cabecera = "MBrightNess - medición $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') en $env:COMPUTERNAME`n"
 ($cabecera + $tabla) | Out-File -Encoding utf8 $txt
 $resultados | ConvertTo-Json | Out-File -Encoding utf8 $json
 Write-Host "Resultados guardados en $txt y $json"

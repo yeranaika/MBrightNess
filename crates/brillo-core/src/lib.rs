@@ -1,4 +1,4 @@
-//! Núcleo de BrilloTray, en Rust puro.
+//! Núcleo de MBrightNess, en Rust puro.
 //!
 //! Compila y se prueba en Linux (`cargo test -p brillo-core`). Contiene los
 //! contratos compartidos por todas las tareas (modelo, backend, motor, IPC),

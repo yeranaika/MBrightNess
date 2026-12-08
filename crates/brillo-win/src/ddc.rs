@@ -1,4 +1,4 @@
-//! Backend DDC/CI de BrilloTray (T4; RF-01 a RF-05, RNF-10).
+//! Backend DDC/CI de MBrightNess (T4; RF-01 a RF-05, RNF-10).
 //!
 //! El módulo tiene dos partes:
 //!

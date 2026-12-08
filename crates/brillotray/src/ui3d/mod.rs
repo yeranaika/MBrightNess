@@ -1,4 +1,4 @@
-//! Bandeja y panel de BrilloTray (T7: RF-06, RF-07, RF-08, RF-23, RNF-06,
+//! Bandeja y panel de MBrightNess (T7: RF-06, RF-07, RF-08, RF-23, RNF-06,
 //! RNF-11, RNF-12).
 //!
 //! UI Win32 nativa (SPEC: `Shell_NotifyIconW` + `TRACKBAR_CLASS`), sin crates
@@ -283,7 +283,7 @@ mod tests {
 
         let panel = PanelModel::from_monitors(&mons, true);
         assert_eq!(panel.rows.len(), 2);
-        assert!(tooltip(&mons).starts_with("BrilloTray — 1:"));
+        assert!(tooltip(&mons).starts_with("MBrightNess — 1:"));
     }
 
     #[test]

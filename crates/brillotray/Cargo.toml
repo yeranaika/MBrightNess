@@ -1,6 +1,6 @@
 [package]
 name = "brillotray"
-description = "Binario de BrilloTray: modo bandeja, CLI y cableado de hilos."
+description = "Binario de MBrightNess: modo bandeja, CLI y cableado de hilos."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,7 +8,7 @@ publish.workspace = true
 build = "build.rs"
 
 [[bin]]
-name = "brillotray"
+name = "MBrightNess"
 path = "src/main.rs"
 
 [dependencies]
