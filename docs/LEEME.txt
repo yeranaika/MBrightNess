@@ -1,0 +1,100 @@
+MBrightNess — paquete de prueba (Windows 10/11, sin instalador)
+==============================================================
+
+Qué es
+------
+Aplicación de bandeja que controla el brillo de cada monitor por DDC/CI,
+con perfiles automáticos, reglas por horario, atajos de teclado, CLI,
+API local protegida y ventana de Ajustes.
+
+Cómo probarlo
+-------------
+1. Doble clic en `MBrightNess.exe` (no necesita instalador ni permisos de admin).
+2. Aparece el icono de sol en la bandeja; al pasar el mouse se muestra el brillo.
+3. Clic en el icono → panel con un control por monitor y la casilla "Mover juntos".
+4. Menú de la bandeja → Perfiles, Pausa, Editar reglas (abre Ajustes), Abrir logs,
+   Autoarranque, Acerca de, Salir.
+5. Atajos: Ctrl+Alt+↑ / Ctrl+Alt+↓ (subir/bajar brillo).
+
+Ventana Ajustes (T17)
+---------------------
+- Reloj digital, estado de automatización (activa/pausada) y próximo cambio.
+- "Automatizaciones existentes": cada regla con su hora, brillo y botones
+  "Deshabilitar"/"Activar" y "Eliminar" (con confirmación; guarda respaldo
+  en config.toml.bak).
+- "Nueva regla": nombre, desde/hasta (o solo hora), monitores y brillo.
+  Al crear cierra el formulario y lo agrega a la lista.
+- Botones "Aplicar" (guarda en config.toml) y "Descartar".
+- Se repinta solo cuando algo cambia (máx. 1 vez por segundo).
+
+Línea temporal (T19)
+---------------------
+- Franja de 00:00 a 24:00 arriba de la lista: marcas cada hora y etiquetas
+  cada 3 horas.
+- Las reglas de hora única aparecen como un pin; las de horario "fuera"
+  aparecen como banda (si cruzan la medianoche, banda partida en los dos
+  extremos).
+- Clic en la barra vacía → crea una regla con esa hora ya cargada.
+- Arrastra un pin o una banda para mover la hora (paso de 5 minutos).
+- Clic en un pin o banda → queda seleccionada y se puede eliminar con el
+  botón "Eliminar".
+
+Tema configurable (T20)
+-----------------------
+En `%APPDATA%\BrilloTray\config.toml` puedes agregar un bloque (opcional):
+
+    [tema]
+    fondo = "#101828"
+    texto = "#F5F7FA"
+    acento = "#F4B400"
+    btn_fondo = "#1B263B"
+    btn_texto = "#E8EDF5"
+    borde = "#2B3A55"
+
+- Cada valor es `#RRGGBB`. Si falta una línea o es inválida, se usa el
+  color por defecto y se avisa en el log: nunca se rompe.
+- En Ajustes → "Apariencia" puedes cambiar colores con muestras y volver
+  al tema por defecto con un botón.
+
+API local protegida (T21)
+-------------------------
+- Puerto `8765` (cambiable en `config.toml`, `[api]`).
+- Endpoints: `/salud`, `/estado`, `/monitores` (GET) y `/brillo`, `/pausar`,
+  `/reanudar`, `/aplicar`, `/regla`, `/perfil` (POST). Respuesta
+  `{"ok":true|false,"code":n,"data":...,"error":null|"..."}`.
+- Requiere una clave: sin ella o con la incorrecta responde `401`.
+  La app termina si no encuentra ninguna (`fail-closed`).
+- Dónde va la clave, en este orden: variable de entorno
+  `MBRIGHTNESS_API_KEY`, luego el archivo `.env` junto al `.exe`, luego
+  `%APPDATA%\BrilloTray\.env`. Formato `CLAVE=valor` (una por línea,
+  `#` comenta, sin comillas).
+
+  Ejemplo `.env` junto al exe:
+
+      MBRIGHTNESS_API_KEY=*** cambia este valor
+
+  Llamada de ejemplo:
+
+      curl http://127.0.0.1:8765/monitores -H "X-Api-Key: *** cambia este valor"
+
+  También acepta `Authorization: Bearer <clave>`.
+- `.env` nunca se sube a git; `.env.example` está en el repositorio.
+
+CLI
+---
+`MBrightNess.exe list|aplicar|pausar --json` devuelve la misma estructura
+JSON que la API (sin clave: el CLI corre en el mismo proceso).
+
+Dónde quedan los archivos
+-------------------------
+- Configuración: `%APPDATA%\BrilloTray\config.toml` (y `config.toml.bak`).
+- Clave de la API: `.env` (junto al exe) o `%APPDATA%\BrilloTray\.env`.
+- Logs: `%LOCALAPPDATA%\BrilloTray\*.log`.
+
+Notas de uso
+------------
+- No necesita administrador; el brillo usa DDC/CI (si un monitor no
+  responde, se avisa en el log y en el panel).
+- Un proceso lanzado desde una sesión SSH muere al cerrar la sesión:
+  abre el `.exe` desde el escritorio o deja el autoarranque activado.
+- Reglas de ejemplo: ver `config-ejemplo.toml`.
