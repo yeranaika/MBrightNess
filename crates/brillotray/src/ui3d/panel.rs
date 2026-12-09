@@ -20,8 +20,9 @@ use std::cell::RefCell;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+use brillo_core::config::parse as parse_config;
 use brillo_core::config::{Config, Tema};
-use brillo_core::config_write::{borrar_regla, guardar_intervalo, FormularioRegla};
+use brillo_core::config_write::{borrar_regla, guardar_intervalo, ruta_respaldo, FormularioRegla};
 use brillo_core::engine::Event;
 use brillo_core::glue::disabled_path;
 use brillo_core::ipc::{IpcRequest, IpcResponse};
@@ -30,10 +31,11 @@ use chrono::Local;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontIndirectW, CreateSolidBrush, DeleteObject, EndPaint, FillRect, FrameRect,
-    GetMonitorInfoW, GetStockObject, InvalidateRect, MonitorFromPoint, SetBkColor, SetTextColor,
-    DEFAULT_GUI_FONT, HBRUSH, HDC, HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    PAINTSTRUCT,
+    BeginPaint, CreateFontIndirectW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
+    FrameRect, GetMonitorInfoW, GetStockObject, InvalidateRect, MonitorFromPoint, SelectObject,
+    SetBkColor, SetBkMode, SetTextColor, DEFAULT_GUI_FONT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, HGDIOBJ, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
@@ -43,7 +45,9 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForMonitor, SystemParametersInfoForDpi, MDT_EFFECTIVE_DPI,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetCapture, GetFocus, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetCapture, GetFocus, ReleaseCapture, SetCapture, SetFocus,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetParent, GetWindowRect,
     GetWindowTextW, IsChild, IsDialogMessageW, IsWindowVisible, KillTimer, LoadCursorW,
@@ -65,12 +69,13 @@ use super::clock::ClockTime;
 use super::confirm;
 use super::layout::{
     detect_edge, ids, panel_layout_full, place_panel, settings_layout, AutoSpec, ClockRects,
-    FieldRects, Rect as LRect, BASE_DPI,
+    FieldRects, Rect as LRect, TimelineRects, BASE_DPI,
 };
 use super::model::PanelModel;
 use super::skin::{self, is_dark, ButtonColors};
 use super::theme::{system_theme, Rgb, Theme};
 use super::throttle::RowThrottles;
+use super::timeline::{self, Hit, Item, Shape, Track};
 use super::tray::{self, with_state, WM_UI_CLOSE_PANEL, WM_UI_REBUILD_SETTINGS};
 use super::window_state::{repaint_interval, WinCmd, WinEvent};
 
@@ -285,6 +290,546 @@ fn paint_read<R>(win: isize, f: impl FnOnce(&PaintInfo) -> R) -> Option<R> {
         let c = c.try_borrow().ok()?;
         c.iter().find(|(w, _)| *w == win).map(|(_, i)| f(i))
     })
+}
+
+// ── Línea temporal (T19): estado, pintado y ratón. La lógica está en `timeline`.
+
+/// Colores de la línea temporal: todos salen de la paleta del tema (T20).
+#[derive(Clone, Copy)]
+struct TimelineColors {
+    background: u32,
+    /// Fondo de la franja.
+    bar: u32,
+    border: u32,
+    text: u32,
+    disabled: u32,
+    accent: u32,
+    /// Letras sobre el acento.
+    on_accent: u32,
+}
+
+/// Arrastre en curso: la regla se mueve en pantalla y solo se guarda al soltar.
+struct DragState {
+    item: usize,
+    /// Minuto donde se agarró el elemento.
+    grab: u32,
+    origin: Shape,
+    preview: Shape,
+}
+
+/// Estado de la línea temporal de la ventana de ajustes (una sola).
+struct TimelineState {
+    hwnd: isize,
+    rects: TimelineRects,
+    items: Vec<Item>,
+    /// Regla seleccionada (por nombre: sobrevive a reconstruir la ventana).
+    selected: Option<String>,
+    drag: Option<DragState>,
+    font: Option<HFONT>,
+    colors: TimelineColors,
+}
+
+thread_local! {
+    static TIMELINE: RefCell<Option<TimelineState>> = const { RefCell::new(None) };
+}
+
+/// Ejecuta `f` sobre la línea temporal sin fallar si está prestada.
+fn timeline_with<R>(f: impl FnOnce(&mut TimelineState) -> R) -> Option<R> {
+    TIMELINE.with(|c| c.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+impl TimelineState {
+    fn track(&self) -> Track {
+        let r = &self.rects.track;
+        Track {
+            left: r.left,
+            right: r.right,
+            top: r.top,
+            bottom: r.bottom,
+        }
+    }
+
+    /// Tolerancia horizontal para agarrar una marca.
+    fn pin_tol(&self) -> i32 {
+        (self.rects.pin_h / 3).max(3)
+    }
+
+    /// Forma que se dibuja: la de la vista previa si se está arrastrando.
+    fn shape_of(&self, i: usize) -> Shape {
+        match &self.drag {
+            Some(d) if d.item == i => d.preview,
+            _ => self.items[i].shape,
+        }
+    }
+
+    fn hit(&self, x: i32, y: i32) -> Hit {
+        timeline::hit_test(
+            &self.items,
+            &self.track(),
+            x,
+            y,
+            self.pin_tol(),
+            self.rects.pin_h,
+        )
+    }
+}
+
+/// Repinta solo la zona de la línea temporal (sin borrar: el pintado la rellena).
+fn timeline_invalidate(hwnd: isize, canvas: LRect) {
+    let r = RECT {
+        left: canvas.left,
+        top: canvas.top,
+        right: canvas.right,
+        bottom: canvas.bottom,
+    };
+    // SAFETY: `hwnd` es la ventana de ajustes y `r` es local.
+    unsafe {
+        let _ = InvalidateRect(Some(HWND(hwnd as *mut _)), Some(&r), false);
+    }
+}
+
+/// Rellena un rectángulo con un color.
+///
+/// # Safety
+/// `hdc` debe ser un contexto de dispositivo válido durante la llamada.
+unsafe fn fill(hdc: HDC, r: &RECT, color: u32) {
+    // SAFETY: el pincel es local y se borra antes de salir.
+    unsafe {
+        let b = CreateSolidBrush(COLORREF(color));
+        FillRect(hdc, r, b);
+        let _ = DeleteObject(HGDIOBJ(b.0));
+    }
+}
+
+/// Contorno de `thick` px alrededor de `r`.
+///
+/// # Safety
+/// Igual que [`fill`].
+unsafe fn outline(hdc: HDC, r: &RECT, color: u32, thick: i32) {
+    // SAFETY: el pincel es local y se borra antes de salir.
+    unsafe {
+        let b = CreateSolidBrush(COLORREF(color));
+        let mut r = *r;
+        for _ in 0..thick {
+            FrameRect(hdc, &r, b);
+            r = RECT {
+                left: r.left + 1,
+                top: r.top + 1,
+                right: r.right - 1,
+                bottom: r.bottom - 1,
+            };
+        }
+        let _ = DeleteObject(HGDIOBJ(b.0));
+    }
+}
+
+/// Texto de una línea dentro de `r`.
+///
+/// # Safety
+/// Igual que [`fill`].
+unsafe fn text_in(hdc: HDC, text: &str, r: &RECT, color: u32, right: bool) {
+    let mut units: Vec<u16> = text.encode_utf16().collect();
+    let mut r = *r;
+    // SAFETY: `units` y `r` son locales.
+    unsafe {
+        SetTextColor(hdc, COLORREF(color));
+        DrawTextW(
+            hdc,
+            &mut units,
+            &mut r,
+            DT_SINGLELINE
+                | DT_VCENTER
+                | DT_NOPREFIX
+                | DT_END_ELLIPSIS
+                | if right { DT_RIGHT } else { DT_LEFT },
+        );
+    }
+}
+
+/// Pinta la línea temporal: fondo, escala, bandas y marcas.
+fn paint_timeline(hwnd: HWND, hdc: HDC) {
+    TIMELINE.with(|c| {
+        let Ok(c) = c.try_borrow() else { return };
+        let Some(st) = c.as_ref().filter(|s| s.hwnd == hwnd.0 as isize) else {
+            return;
+        };
+        let (col, tr, track) = (st.colors, st.rects, st.track());
+        let rc = |l: i32, t: i32, r: i32, b: i32| RECT {
+            left: l,
+            top: t,
+            right: r,
+            bottom: b,
+        };
+        let unit = (tr.pin_h / 16).max(1);
+        // SAFETY: `hdc` viene de BeginPaint; la fuente se restaura al final.
+        unsafe {
+            fill(
+                hdc,
+                &rc(
+                    tr.canvas.left,
+                    tr.canvas.top,
+                    tr.canvas.right,
+                    tr.canvas.bottom,
+                ),
+                col.background,
+            );
+            let bar = rc(track.left, track.top, track.right, track.bottom);
+            fill(hdc, &bar, col.bar);
+            SetBkMode(hdc, TRANSPARENT);
+            let old = st.font.map(|f| SelectObject(hdc, HGDIOBJ(f.0)));
+
+            // Escala: una marca corta por hora, etiqueta cada 3 h.
+            let tick_h = (track.bottom - track.top) / 4;
+            for t in timeline::ticks(&track) {
+                let h = if t.labeled { tick_h * 2 } else { tick_h };
+                let x0 = t.x.min(track.right - unit);
+                fill(
+                    hdc,
+                    &rc(x0, track.bottom - h, x0 + unit, track.bottom),
+                    col.border,
+                );
+                if t.labeled {
+                    let lw = unit * 28;
+                    let r = rc(t.x - lw / 2, tr.labels.top, t.x + lw / 2, tr.labels.bottom);
+                    let label = timeline::tick_label(t.hour);
+                    text_in(hdc, &label, &r, col.text, false);
+                }
+            }
+
+            // Bandas (debajo de las marcas).
+            for (i, it) in st.items.iter().enumerate() {
+                let Shape::Band { from, to } = st.shape_of(i) else {
+                    continue;
+                };
+                let selected = st.selected.as_deref() == Some(it.name.as_str());
+                let fill_c = if it.enabled { col.accent } else { col.disabled };
+                let segs = timeline::band_segments(from, to);
+                for (n, &(a, b)) in segs.iter().enumerate() {
+                    let r = rc(
+                        timeline::minute_to_x(&track, a),
+                        track.top,
+                        timeline::minute_to_x(&track, b).max(timeline::minute_to_x(&track, a) + 1),
+                        track.bottom,
+                    );
+                    fill(hdc, &r, fill_c);
+                    if selected {
+                        outline(hdc, &r, col.text, 2 * unit);
+                    }
+                    if n == 0 && r.right - r.left > unit * 24 {
+                        let inner = rc(r.left + 4 * unit, r.top, r.right - 2 * unit, r.bottom);
+                        text_in(hdc, &it.name, &inner, col.on_accent, false);
+                    }
+                }
+            }
+
+            // Marcas: cabeza arriba, tallo hasta la franja y nombre al costado.
+            let head = tr.pin_h * 5 / 8;
+            for (i, it) in st.items.iter().enumerate() {
+                let Shape::Pin { minute } = st.shape_of(i) else {
+                    continue;
+                };
+                let selected = st.selected.as_deref() == Some(it.name.as_str());
+                let color = if it.enabled { col.accent } else { col.disabled };
+                let x = timeline::minute_to_x(&track, minute);
+                let stem = rc(x - unit, tr.canvas.top + head, x + unit + 1, track.bottom);
+                fill(hdc, &stem, color);
+                let top = tr.canvas.top;
+                let head_r = rc(x - head / 2, top, x + head / 2 + 1, top + head);
+                fill(hdc, &head_r, color);
+                if selected {
+                    outline(hdc, &head_r, col.text, unit);
+                    fill(
+                        hdc,
+                        &rc(x - unit, top + head, x + unit + 1, track.bottom),
+                        col.text,
+                    );
+                }
+                // Nombre a la derecha de la cabeza (a la izquierda si no cabe).
+                let room = unit * 90;
+                let on_right = x + head / 2 + 2 * unit + room <= tr.canvas.right;
+                let line = if on_right {
+                    rc(
+                        x + head / 2 + 2 * unit,
+                        top,
+                        x + head / 2 + 2 * unit + room,
+                        top + head,
+                    )
+                } else {
+                    rc(
+                        x - head / 2 - 2 * unit - room,
+                        top,
+                        x - head / 2 - 2 * unit,
+                        top + head,
+                    )
+                };
+                let name_c = if it.enabled { col.text } else { col.disabled };
+                text_in(hdc, &it.name, &line, name_c, !on_right);
+            }
+
+            outline(hdc, &bar, col.border, 1);
+            if let Some(old) = old {
+                SelectObject(hdc, old);
+            }
+        }
+    });
+}
+
+/// Coordenadas del cliente en `lparam` (con signo: el ratón capturado puede
+/// salirse de la ventana).
+fn mouse_xy(lparam: LPARAM) -> (i32, i32) {
+    let v = lparam.0 as u32;
+    (
+        i32::from(v as u16 as i16),
+        i32::from((v >> 16) as u16 as i16),
+    )
+}
+
+/// `WM_LBUTTONDOWN`: agarra una marca/banda (y la selecciona) o, sobre la
+/// barra vacía, abre "Nueva regla" con esa hora.
+fn on_timeline_down(hwnd: HWND, lparam: LPARAM) {
+    let (x, y) = mouse_xy(lparam);
+    // Resultado: (canvas, hubo cambio visible, qué hacer fuera del borrow).
+    enum Next {
+        None,
+        Grab(usize),
+        Prefill(u32),
+    }
+    let out = timeline_with(|st| {
+        if st.hwnd != hwnd.0 as isize {
+            return None;
+        }
+        let track = st.track();
+        let before = st.selected.clone();
+        let next = match st.hit(x, y) {
+            Hit::Item(i) => {
+                st.selected = Some(st.items[i].name.clone());
+                let shape = st.items[i].shape;
+                st.drag = Some(DragState {
+                    item: i,
+                    grab: timeline::x_to_minute(&track, x),
+                    origin: shape,
+                    preview: shape,
+                });
+                Next::Grab(st.items[i].rule)
+            }
+            Hit::Empty => {
+                st.selected = None;
+                Next::Prefill(timeline::snap(timeline::x_to_minute(&track, x)))
+            }
+            Hit::Outside => {
+                st.selected = None;
+                Next::None
+            }
+        };
+        Some((st.rects.canvas, before != st.selected, next))
+    })
+    .flatten();
+    let Some((canvas, changed, next)) = out else {
+        return;
+    };
+    if changed {
+        timeline_invalidate(hwnd.0 as isize, canvas);
+    }
+    match next {
+        Next::None => {}
+        Next::Grab(rule) => {
+            // SAFETY: `hwnd` es la ventana de ajustes; el ratón queda capturado
+            // hasta soltar el botón.
+            unsafe {
+                SetCapture(hwnd);
+            }
+            // El botón "Eliminar" de esa regla recibe el foco: Espacio/Enter
+            // lo pulsan (con su confirmación de siempre).
+            let del = with_state(|s| {
+                let r = s.settings.as_ref()?.auto.as_ref()?.rules.get(rule)?;
+                Some(r.delete)
+            })
+            .flatten();
+            if let Some(d) = del.filter(|d| !d.0.is_null()) {
+                // SAFETY: `d` es un botón vivo de la ventana de ajustes.
+                unsafe {
+                    let _ = SetFocus(Some(d));
+                }
+            }
+        }
+        Next::Prefill(minute) => prefill_form(minute),
+    }
+}
+
+/// Click en la barra vacía: el reloj "Desde" del formulario toma esa hora y el
+/// foco pasa al nombre, listo para escribir.
+fn prefill_form(minute: u32) {
+    let Some(time) = ClockTime::new((minute / 60) as u16, (minute % 60) as u16) else {
+        return;
+    };
+    finish_any_edit(true);
+    let shown = with_clock(0, |c| {
+        let old = c.time;
+        c.time = time;
+        (old, c.hour_h, c.minute_h)
+    });
+    if let Some((old, hour_h, minute_h)) = shown {
+        if old.hour() != time.hour() {
+            set_text(hour_h, &time.hour_text());
+        }
+        if old.minute() != time.minute() {
+            set_text(minute_h, &time.minute_text());
+        }
+    }
+    let nombre = with_state(|s| s.settings.as_ref()?.form.as_ref().map(|f| f.nombre)).flatten();
+    if let Some(h) = nombre {
+        set_form_message(&format!("Hora precargada: {}.", timeline::hhmm(minute)));
+        // SAFETY: `h` es el cuadro "Nombre", vivo mientras exista la ventana.
+        unsafe {
+            let _ = SetFocus(Some(h));
+        }
+    }
+}
+
+/// `WM_MOUSEMOVE`: con un arrastre en curso mueve la vista previa; repinta
+/// solo si la forma cambió (los pasos son de 5 min, no cada píxel).
+fn on_timeline_move(hwnd: HWND, lparam: LPARAM) {
+    let (x, _) = mouse_xy(lparam);
+    let canvas = timeline_with(|st| {
+        if st.hwnd != hwnd.0 as isize {
+            return None;
+        }
+        let track = st.track();
+        let cur = timeline::x_to_minute(&track, x);
+        let d = st.drag.as_mut()?;
+        let next = timeline::drag_shape(d.origin, d.grab, cur);
+        if next == d.preview {
+            return None;
+        }
+        d.preview = next;
+        Some(st.rects.canvas)
+    })
+    .flatten();
+    if let Some(canvas) = canvas {
+        timeline_invalidate(hwnd.0 as isize, canvas);
+    }
+}
+
+/// `WM_LBUTTONUP`: suelta el elemento; si cambió, escribe `config.toml`.
+fn on_timeline_up(hwnd: HWND) {
+    let done = timeline_with(|st| {
+        if st.hwnd != hwnd.0 as isize {
+            return None;
+        }
+        let d = st.drag.take()?;
+        let it = st.items.get(d.item)?;
+        let moved = d.preview != d.origin;
+        let edits = timeline::shape_edits(it, d.preview);
+        Some((it.name.clone(), moved, edits, d.preview, st.rects.canvas))
+    })
+    .flatten();
+    // SAFETY: solo se suelta la captura que tomó `on_timeline_down`.
+    unsafe {
+        if GetCapture() == hwnd {
+            let _ = ReleaseCapture();
+        }
+    }
+    let Some((name, moved, edits, preview, canvas)) = done else {
+        return;
+    };
+    if !moved {
+        return;
+    }
+    // Hasta que la ventana se reconstruya se ve la forma nueva; si falla el
+    // guardado se vuelve a la original.
+    let saved = save_timeline_edit(&name, &edits, preview);
+    if !saved {
+        timeline_invalidate(hwnd.0 as isize, canvas);
+    }
+}
+
+/// `WM_CAPTURECHANGED`: perdió la captura sin soltar el botón → se cancela.
+fn on_timeline_cancel(hwnd: HWND) {
+    let canvas = timeline_with(|st| {
+        if st.hwnd != hwnd.0 as isize {
+            return None;
+        }
+        st.drag.take().map(|_| st.rects.canvas)
+    })
+    .flatten();
+    if let Some(canvas) = canvas {
+        timeline_invalidate(hwnd.0 as isize, canvas);
+    }
+}
+
+/// Escribe `config.toml` con el respaldo `.bak`; si lo escrito no parsea,
+/// restaura el original (misma mecánica que `config_write`).
+fn write_with_backup(
+    path: &std::path::Path,
+    original: &str,
+    nuevo: &str,
+) -> Result<Config, String> {
+    let bak = ruta_respaldo(path);
+    std::fs::write(&bak, original)
+        .map_err(|e| format!("no se pudo crear el respaldo {}: {e}", bak.display()))?;
+    let restore = |motivo: String| match std::fs::write(path, original) {
+        Ok(()) => format!("{motivo} (se restauró config.toml)"),
+        Err(e) => format!("{motivo}; además falló restaurar config.toml: {e}"),
+    };
+    std::fs::write(path, nuevo)
+        .map_err(|e| restore(format!("no se pudo escribir {}: {e}", path.display())))?;
+    let leido = std::fs::read_to_string(path)
+        .map_err(|e| restore(format!("no se pudo releer config.toml: {e}")))?;
+    parse_config(&leido).map_err(|e| {
+        let e: Vec<String> = e.iter().map(ToString::to_string).collect();
+        restore(e.join("; "))
+    })
+}
+
+/// Guarda las horas nuevas de la regla arrastrada. `true` si se escribió (la
+/// ventana se reconstruye y la regla sigue seleccionada).
+fn save_timeline_edit(name: &str, edits: &[(usize, u32)], shape: Shape) -> bool {
+    let Some(path) = default_config_path() else {
+        set_form_message("No se encontró la carpeta de configuración.");
+        return false;
+    };
+    let result = std::fs::read_to_string(&path)
+        .map_err(|e| format!("no se pudo leer {}: {e}", path.display()))
+        .and_then(|original| {
+            let nuevo = timeline::reescribir_cuando(&original, edits)?;
+            write_with_backup(&path, &original, &nuevo)
+        });
+    let text = match shape {
+        Shape::Pin { minute } => format!("Regla '{name}' movida a las {}.", timeline::hhmm(minute)),
+        Shape::Band { from, to } => format!(
+            "Regla '{name}' movida: {} a {}.",
+            timeline::hhmm(from),
+            timeline::hhmm(to)
+        ),
+    };
+    match result {
+        Ok(cfg) => {
+            config_written(&path, &cfg, text);
+            true
+        }
+        Err(e) => {
+            set_form_message(&format!("No se pudo mover '{name}': {e}"));
+            false
+        }
+    }
+}
+
+/// Una casilla cambió de estado: la marca/banda se atenúa o se enciende.
+fn timeline_set_enabled(name: &str, enabled: bool) {
+    let canvas = timeline_with(|st| {
+        let mut changed = false;
+        for it in st.items.iter_mut().filter(|it| it.name == name) {
+            if it.enabled != enabled {
+                it.enabled = enabled;
+                changed = true;
+            }
+        }
+        changed.then(|| (st.hwnd, st.rects.canvas))
+    })
+    .flatten();
+    if let Some((hwnd, canvas)) = canvas {
+        timeline_invalidate(hwnd, canvas);
+    }
 }
 
 const WM_USER: u32 = 0x0400;
