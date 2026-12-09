@@ -123,6 +123,86 @@ impl Default for Api {
     }
 }
 
+/// Color `[r, g, b]`.
+pub type Color = [u8; 3];
+
+/// Interpreta `#RRGGBB` de forma estricta (6 dígitos hexadecimales, con `#`).
+/// `#RGB`, sin `#`, con espacios o fuera de rango → error con el motivo.
+pub fn parse_color(texto: &str) -> Result<Color, String> {
+    let Some(hex) = texto.strip_prefix('#') else {
+        return Err(format!("'{texto}' debe empezar con # (formato #RRGGBB)"));
+    };
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("'{texto}' no es #RRGGBB (6 dígitos hexadecimales)"));
+    }
+    let canal = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).map_err(|e| e.to_string());
+    Ok([canal(0)?, canal(2)?, canal(4)?])
+}
+
+/// `[r, g, b]` → `#RRGGBB` (mayúsculas).
+pub fn formatear_color(c: Color) -> String {
+    format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])
+}
+
+/// Sección `[tema]` (T20): colores opcionales. `None` = el valor por defecto
+/// de la app (los colores de siempre, según el tema claro/oscuro de Windows).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tema {
+    /// Fondo de las ventanas.
+    pub fondo: Option<Color>,
+    /// Color de las letras.
+    pub texto: Option<Color>,
+    /// Marcas, progreso y foco.
+    pub acento: Option<Color>,
+    /// Fondo de los botones.
+    pub boton_fondo: Option<Color>,
+    /// Letras de los botones.
+    pub boton_texto: Option<Color>,
+    /// Borde y separadores.
+    pub borde: Option<Color>,
+}
+
+impl Tema {
+    /// Nombres de las claves de `[tema]`, en el orden en que se escriben.
+    pub const CLAVES: [&'static str; 6] = [
+        "fondo",
+        "texto",
+        "acento",
+        "boton_fondo",
+        "boton_texto",
+        "borde",
+    ];
+
+    /// Los seis valores en el orden de [`Tema::CLAVES`].
+    pub fn valores(&self) -> [Option<Color>; 6] {
+        [
+            self.fondo,
+            self.texto,
+            self.acento,
+            self.boton_fondo,
+            self.boton_texto,
+            self.borde,
+        ]
+    }
+
+    /// Construye un tema desde seis valores en el orden de [`Tema::CLAVES`].
+    pub fn desde_valores(v: [Option<Color>; 6]) -> Tema {
+        Tema {
+            fondo: v[0],
+            texto: v[1],
+            acento: v[2],
+            boton_fondo: v[3],
+            boton_texto: v[4],
+            borde: v[5],
+        }
+    }
+
+    /// `true` si no define ningún color.
+    pub fn es_vacio(&self) -> bool {
+        self.valores().iter().all(Option::is_none)
+    }
+}
+
 /// Un perfil con nombre (`[perfiles]`, RF-23): conjunto de acciones inmediatas.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Perfil {
@@ -141,6 +221,11 @@ pub struct Config {
     pub atajos: Atajos,
     /// Sección `[api]`.
     pub api: Api,
+    /// Sección `[tema]` (T20).
+    pub tema: Tema,
+    /// Avisos no fatales (p. ej. un color de `[tema]` inválido): la app los
+    /// escribe en el log; no impiden cargar la config.
+    pub avisos: Vec<String>,
     /// Sección `[monitores]`: alias → ID estable, en orden alfabético de alias.
     pub monitores: BTreeMap<String, MonitorId>,
     /// Reglas en el orden en que aparecen en el archivo.
@@ -170,8 +255,10 @@ pub fn parse(texto: &str) -> Result<Config, Vec<ConfigError>> {
     let mut ctx = Ctx {
         src: &src,
         errores: Vec::new(),
+        avisos: Vec::new(),
     };
-    let config = ctx.config(doc.get_ref());
+    let mut config = ctx.config(doc.get_ref());
+    config.avisos = std::mem::take(&mut ctx.avisos);
     if ctx.errores.is_empty() {
         Ok(config)
     } else {
@@ -215,6 +302,7 @@ type Tabla<'i> = DeTable<'i>;
 struct Ctx<'a> {
     src: &'a Fuente<'a>,
     errores: Vec<ConfigError>,
+    avisos: Vec<String>,
 }
 
 fn tipo(v: &DeValue<'_>) -> &'static str {
@@ -337,6 +425,13 @@ impl Ctx<'_> {
                         config.api = self.api(t);
                     }
                 }
+                "tema" => match valor.get_ref() {
+                    DeValue::Table(t) => config.tema = self.tema(t),
+                    _ => self.aviso(
+                        offset,
+                        "[tema] debe ser una tabla; se usan los colores por defecto",
+                    ),
+                },
                 "monitores" => monitores = Some(valor),
                 "perfiles" => perfiles = Some(valor),
                 "regla" => reglas = Some(valor),
@@ -456,6 +551,50 @@ impl Ctx<'_> {
             ),
         );
         None
+    }
+
+    /// Aviso no fatal con su posición (va al log, no invalida la config).
+    fn aviso(&mut self, offset: usize, mensaje: impl AsRef<str>) {
+        let (linea, columna) = self.src.pos(offset);
+        self.avisos.push(format!(
+            "línea {linea}, columna {columna}: {}",
+            mensaje.as_ref()
+        ));
+    }
+
+    /// `[tema]`: nunca falla; cada valor inválido (o clave desconocida) queda
+    /// en su valor por defecto y se anota un aviso.
+    fn tema(&mut self, t: &Tabla<'_>) -> Tema {
+        let mut tema = Tema::default();
+        for (clave, offset, v) in entradas(t) {
+            let destino = match clave {
+                "fondo" => &mut tema.fondo,
+                "texto" => &mut tema.texto,
+                "acento" => &mut tema.acento,
+                "boton_fondo" => &mut tema.boton_fondo,
+                "boton_texto" => &mut tema.boton_texto,
+                "borde" => &mut tema.borde,
+                otra => {
+                    self.aviso(
+                        offset,
+                        format!("clave desconocida '{otra}' en [tema]; se ignora"),
+                    );
+                    continue;
+                }
+            };
+            let leido = match v.get_ref() {
+                DeValue::String(s) => parse_color(s),
+                otro => Err(format!("debe ser un texto #RRGGBB, no {}", tipo(otro))),
+            };
+            match leido {
+                Ok(c) => *destino = Some(c),
+                Err(m) => self.aviso(
+                    v.span().start,
+                    format!("[tema] {clave}: {m}; se usa el color por defecto"),
+                ),
+            }
+        }
+        tema
     }
 
     fn api(&mut self, t: &Tabla<'_>) -> Api {
@@ -1014,6 +1153,67 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad:?} debe fallar");
         }
+    }
+
+    #[test]
+    fn color_estricto() {
+        assert_eq!(parse_color("#0F1115"), Ok([0x0F, 0x11, 0x15]));
+        assert_eq!(parse_color("#ffffff"), Ok([255, 255, 255]));
+        assert_eq!(formatear_color([0x0F, 0x11, 0x15]), "#0F1115");
+        for bad in [
+            "", "#", "#FFF", "FFFFFF", "#GGGGGG", "#1234567", " #FFFFFF", "#FFFFFF ", "#-12345",
+        ] {
+            assert!(parse_color(bad).is_err(), "{bad:?} debe fallar");
+        }
+    }
+
+    #[test]
+    fn tema_por_defecto_sin_bloque() {
+        let c = ok("");
+        assert_eq!(c.tema, Tema::default());
+        assert!(c.tema.es_vacio());
+        assert!(c.avisos.is_empty());
+        assert!(ok(default_config()).tema.es_vacio());
+    }
+
+    #[test]
+    fn tema_se_parsea() {
+        let c = ok("[tema]\nfondo = \"#0F1115\"\ntexto = \"#e5e7eb\"\nacento = \"#3B82F6\"\nboton_fondo = \"#111111\"\nboton_texto = \"#FFFFFF\"\nborde = \"#333941\"\n");
+        assert_eq!(c.tema.fondo, Some([0x0F, 0x11, 0x15]));
+        assert_eq!(c.tema.texto, Some([0xE5, 0xE7, 0xEB]));
+        assert_eq!(c.tema.acento, Some([0x3B, 0x82, 0xF6]));
+        assert_eq!(c.tema.boton_fondo, Some([0x11, 0x11, 0x11]));
+        assert_eq!(c.tema.boton_texto, Some([255, 255, 255]));
+        assert_eq!(c.tema.borde, Some([0x33, 0x39, 0x41]));
+        assert!(c.avisos.is_empty());
+        assert!(!c.tema.es_vacio());
+    }
+
+    #[test]
+    fn tema_parcial_deja_el_resto_por_defecto() {
+        let c = ok("[tema]\nfondo = \"#101010\"\n");
+        assert_eq!(c.tema.fondo, Some([16, 16, 16]));
+        assert_eq!(c.tema.texto, None);
+    }
+
+    #[test]
+    fn tema_invalido_avisa_y_no_falla() {
+        let t = "[tema]\nfondo = \"#FFF\"\ntexto = 5\nborde = \"#12345G\"\nextra = \"#000000\"\nacento = \"#010203\"\n";
+        let c = ok(t);
+        assert_eq!(c.tema.fondo, None);
+        assert_eq!(c.tema.texto, None);
+        assert_eq!(c.tema.borde, None);
+        assert_eq!(c.tema.acento, Some([1, 2, 3]));
+        assert_eq!(c.avisos.len(), 4, "{:?}", c.avisos);
+        assert!(
+            c.avisos.iter().any(|a| a.starts_with("línea 2, columna 9")),
+            "{:?}",
+            c.avisos
+        );
+        // Un [tema] que no es tabla tampoco rompe la carga.
+        let c = ok("tema = 3\n");
+        assert!(c.tema.es_vacio());
+        assert_eq!(c.avisos.len(), 1);
     }
 
     fn pos(e: &[ConfigError]) -> Vec<(usize, usize)> {

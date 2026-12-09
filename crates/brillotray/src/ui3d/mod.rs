@@ -22,6 +22,7 @@
 //! alimenta `monitors`; no se necesita DDC real.
 #![allow(dead_code)] // T10 conecta este módulo desde main.rs/app.rs.
 
+pub mod appearance;
 pub mod auto_state;
 pub mod clock;
 pub mod icon;
@@ -32,7 +33,11 @@ pub mod throttle;
 pub mod window_state;
 
 #[cfg(windows)]
+mod confirm;
+#[cfg(windows)]
 mod panel;
+#[cfg(windows)]
+mod skin;
 #[cfg(windows)]
 mod tray;
 
@@ -42,7 +47,7 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
-use brillo_core::config::{Config, Perfil};
+use brillo_core::config::{Config, Perfil, Tema};
 use brillo_core::engine::Event;
 use brillo_core::glue::{load_disabled, save_disabled};
 use brillo_core::model::{Action, MonitorInfo};
@@ -77,6 +82,8 @@ struct Shared {
 #[derive(Default)]
 struct AutoShared {
     config: AutoConfig,
+    /// Colores de `[tema]` (T20).
+    tema: Tema,
     /// `reglas-deshabilitadas.json`; `None` si no se conoce la carpeta de config.
     disabled_file: Option<PathBuf>,
 }
@@ -118,8 +125,14 @@ impl UiHandle {
             .unwrap_or_default();
         if let Ok(mut a) = self.shared.auto.lock() {
             a.config = AutoConfig::from_config(cfg, disabled);
+            a.tema = cfg.tema;
             a.disabled_file = disabled_file;
         }
+    }
+
+    /// Colores de `[tema]` de la última config cargada (T20).
+    pub fn tema(&self) -> Tema {
+        self.shared.auto.lock().map(|a| a.tema).unwrap_or_default()
     }
 
     /// Copia de lo que la sección "Automatización" necesita de la config.

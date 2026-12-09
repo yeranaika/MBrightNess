@@ -94,6 +94,16 @@ const CLOCK_COLON_W: i32 = 14;
 const CLOCK_ARROW_H: i32 = 22;
 const CLOCK_DIGIT_H: i32 = 40;
 const DELETE_W: i32 = 76;
+/// Ancho del rótulo de color en "Apariencia".
+const THEME_LABEL_W: i32 = 88;
+/// Lado mayor de la muestra de color.
+const SWATCH_W: i32 = 32;
+/// Ancho del campo hexadecimal.
+const THEME_EDIT_W: i32 = 104;
+/// Ancho del cuadro de confirmación (área cliente) y alto de su texto.
+const CONFIRM_W: i32 = 360;
+const CONFIRM_TEXT_H: i32 = 60;
+const CONFIRM_BTN_W: i32 = 84;
 /// Botones de perfil por fila.
 pub const PROFILES_PER_ROW: usize = 3;
 
@@ -187,6 +197,50 @@ pub struct ClockRects {
     pub minute_down: Rect,
 }
 
+/// Una fila de la sección "Apariencia": rótulo, muestra de color, campo
+/// hexadecimal y la línea (bajo la fila) donde sale el motivo del error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct ThemeRowRects {
+    /// Nombre del color.
+    pub label: Rect,
+    /// Cuadrado con el color actual.
+    pub swatch: Rect,
+    /// Campo `#RRGGBB`.
+    pub edit: Rect,
+    /// Línea de error.
+    pub error: Rect,
+}
+
+/// Sección "Apariencia" (T20b) de la ventana de ajustes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppearanceRects {
+    /// Línea separadora sobre la sección (alto de 1 px físico).
+    pub separator: Rect,
+    /// Título "Apariencia".
+    pub title: Rect,
+    /// Una fila por color, en el orden de `Tema::CLAVES`.
+    pub rows: [ThemeRowRects; 6],
+    /// Botón "Tema por defecto".
+    pub reset: Rect,
+    /// Botón "Guardar".
+    pub save: Rect,
+}
+
+/// Rectángulos del cuadro de confirmación Sí/No (T20b).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConfirmLayout {
+    /// Ancho del área cliente.
+    pub width: i32,
+    /// Alto del área cliente.
+    pub height: i32,
+    /// Texto de la pregunta.
+    pub text: Rect,
+    /// Botón "Sí".
+    pub yes: Rect,
+    /// Botón "No" (el predeterminado).
+    pub no: Rect,
+}
+
 /// Rectángulos del formulario "Nueva regla" (solo en la ventana de ajustes).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FormRects {
@@ -238,6 +292,8 @@ pub struct SettingsLayout {
     pub rules: Vec<SettingsRuleRects>,
     /// Línea "+N reglas más" cuando la lista se recorta.
     pub more: Option<Rect>,
+    /// Sección "Apariencia" (T20b): entre la lista y el formulario.
+    pub appearance: AppearanceRects,
     /// Formulario "Nueva regla".
     pub form: FormRects,
 }
@@ -363,6 +419,7 @@ pub fn settings_layout(dpi: u32, rules: usize, rules_hidden: usize) -> SettingsL
             y -= s(RULE_GAP);
         }
     }
+    let (appearance, y) = appearance_rects(dpi, y);
     let (form, bottom) = form_rects(dpi, y);
     SettingsLayout {
         width: s(WIDTH),
@@ -371,7 +428,77 @@ pub fn settings_layout(dpi: u32, rules: usize, rules_hidden: usize) -> SettingsL
         empty,
         rules: list,
         more,
+        appearance,
         form,
+    }
+}
+
+/// Coloca la sección "Apariencia" a partir de `top`; devuelve los
+/// rectángulos y el borde inferior.
+fn appearance_rects(dpi: u32, top: i32) -> (AppearanceRects, i32) {
+    let s = |v: i32| scale(v, dpi);
+    let inner_w = s(WIDTH - 2 * PAD);
+    let mut y = top + s(SECTION_GAP);
+    let separator = Rect::from_size(s(PAD), y, inner_w, 1);
+    y += 1 + s(CHECK_GAP);
+    let title = Rect::from_size(s(PAD), y, inner_w, s(LABEL_H));
+    y += s(LABEL_H) + s(CHECK_GAP);
+    let label_w = s(THEME_LABEL_W);
+    let swatch_w = s(SWATCH_W);
+    let gap = s(BTN_GAP);
+    let mut rows = [ThemeRowRects::default(); 6];
+    for row in &mut rows {
+        let edit_x = s(PAD) + label_w + swatch_w + gap;
+        *row = ThemeRowRects {
+            label: Rect::from_size(s(PAD), y + s(2), label_w, s(LABEL_H)),
+            swatch: Rect::from_size(s(PAD) + label_w, y, swatch_w, s(FORM_EDIT_H)),
+            edit: Rect::from_size(
+                edit_x,
+                y,
+                (s(PAD) + inner_w - edit_x).min(s(THEME_EDIT_W)),
+                s(FORM_EDIT_H),
+            ),
+            error: Rect::from_size(
+                s(PAD) + label_w,
+                y + s(FORM_EDIT_H),
+                inner_w - label_w,
+                s(DETAIL_H),
+            ),
+        };
+        y += s(FORM_EDIT_H) + s(DETAIL_H);
+    }
+    y += s(CHECK_GAP);
+    let half = (inner_w - gap) / 2;
+    let reset = Rect::from_size(s(PAD), y, half, s(BTN_H));
+    let save = Rect::from_size(s(PAD) + half + gap, y, inner_w - half - gap, s(BTN_H));
+    y += s(BTN_H);
+    (
+        AppearanceRects {
+            separator,
+            title,
+            rows,
+            reset,
+            save,
+        },
+        y,
+    )
+}
+
+/// Disposición del cuadro de confirmación Sí/No a `dpi`.
+pub fn confirm_layout(dpi: u32) -> ConfirmLayout {
+    let s = |v: i32| scale(v, dpi);
+    let inner_w = s(CONFIRM_W - 2 * PAD);
+    let text = Rect::from_size(s(PAD), s(PAD), inner_w, s(CONFIRM_TEXT_H));
+    let y = text.bottom + s(SECTION_GAP);
+    let bw = s(CONFIRM_BTN_W);
+    let no = Rect::from_size(s(PAD) + inner_w - bw, y, bw, s(BTN_H));
+    let yes = Rect::from_size(no.left - s(BTN_GAP) - bw, y, bw, s(BTN_H));
+    ConfirmLayout {
+        width: s(CONFIRM_W),
+        height: y + s(BTN_H) + s(PAD),
+        text,
+        yes,
+        no,
     }
 }
 
@@ -652,6 +779,14 @@ pub mod ids {
     pub const CLK_MIN_EDIT: usize = 7;
     /// Cuántas partes tiene un reloj.
     pub const CLK_PARTS: usize = 8;
+    /// Campo hexadecimal de cada color de "Apariencia": `THEME_EDIT_BASE + i`.
+    pub const THEME_EDIT_BASE: usize = 600;
+    /// Cantidad de colores de "Apariencia".
+    pub const THEME_ROWS: usize = 6;
+    /// Botón "Tema por defecto".
+    pub const THEME_RESET: usize = 610;
+    /// Botón "Guardar" de "Apariencia".
+    pub const THEME_SAVE: usize = 611;
 
     /// ID de la `part` del reloj `which` (0 = desde, 1 = hasta).
     pub const fn clock_id(which: usize, part: usize) -> usize {
@@ -671,6 +806,8 @@ pub mod ids {
         let mut v: Vec<usize> = (0..rules)
             .flat_map(|i| [RULE_BASE + i, DELETE_BASE + i])
             .collect();
+        v.extend((0..THEME_ROWS).map(|i| THEME_EDIT_BASE + i));
+        v.extend([THEME_RESET, THEME_SAVE]);
         v.extend([FORM_NOMBRE, FORM_BRILLO, FORM_FUERA, FORM_DIAS, FORM_CREATE]);
         for which in 0..CLOCKS {
             v.extend((0..CLK_PARTS).map(|p| clock_id(which, p)));
@@ -940,6 +1077,11 @@ mod tests {
             v.extend([r.check, r.delete, r.detail]);
         }
         v.extend(l.more);
+        let a = &l.appearance;
+        v.extend([a.title, a.reset, a.save]);
+        for r in &a.rows {
+            v.extend([r.label, r.swatch, r.edit, r.error]);
+        }
         let f = &l.form;
         v.extend([f.title, f.create, f.message]);
         for c in [&f.nombre, &f.brillo, &f.fuera, &f.dias] {
@@ -1043,7 +1185,71 @@ mod tests {
         }
         // Ni sliders de monitores, ni pausa, ni perfiles.
         assert!(ids.iter().all(|i| *i >= ids::RULE_BASE));
-        assert_eq!(ids::settings_ids(0).len(), 5 + ids::CLOCKS * ids::CLK_PARTS);
+        assert_eq!(
+            ids::settings_ids(0).len(),
+            ids::THEME_ROWS + 2 + 5 + ids::CLOCKS * ids::CLK_PARTS
+        );
+    }
+
+    #[test]
+    fn apariencia_va_entre_la_lista_y_nueva_regla_con_seis_filas_ordenadas() {
+        for dpi in [96u32, 120, 144, 192] {
+            for (reglas, ocultas) in [(0, 0), (3, 0), (8, 4)] {
+                let l = settings_layout(dpi, reglas, ocultas);
+                let a = &l.appearance;
+                let ultimo_de_lista = l
+                    .more
+                    .map(|r| r.bottom)
+                    .or_else(|| l.rules.last().map(|r| r.detail.bottom))
+                    .or_else(|| l.empty.map(|r| r.bottom))
+                    .unwrap_or(l.title.bottom);
+                assert!(a.separator.top >= ultimo_de_lista);
+                assert!(a.title.top > a.separator.bottom);
+                assert!(a.rows[0].edit.top >= a.title.bottom);
+                for par in a.rows.windows(2) {
+                    // Cada fila deja su línea de error antes de la siguiente.
+                    assert!(par[0].error.bottom <= par[1].edit.top);
+                    assert!(par[0].error.top >= par[0].edit.bottom);
+                }
+                for r in &a.rows {
+                    assert!(r.swatch.right <= r.edit.left);
+                    assert!(r.label.right <= r.swatch.left);
+                    assert_eq!(r.swatch.top, r.edit.top);
+                    assert!(r.edit.right <= scale(WIDTH - PAD, dpi));
+                }
+                assert!(a.rows[5].error.bottom <= a.reset.top);
+                assert!(a.reset.right <= a.save.left);
+                assert_eq!(a.reset.top, a.save.top);
+                // Y el formulario queda debajo.
+                assert!(l.form.separator.top >= a.reset.bottom);
+            }
+        }
+    }
+
+    #[test]
+    fn el_cuadro_de_confirmacion_cabe_y_no_se_solapa() {
+        for dpi in [96u32, 120, 144, 192] {
+            let c = confirm_layout(dpi);
+            assert_eq!(c.width, scale(CONFIRM_W, dpi));
+            for r in [c.text, c.yes, c.no] {
+                assert!(r.left >= 0 && r.right <= c.width);
+                assert!(r.top >= 0 && r.bottom <= c.height);
+            }
+            assert!(c.text.bottom <= c.yes.top);
+            assert!(c.yes.right <= c.no.left);
+            assert_eq!(c.yes.top, c.no.top);
+            assert_eq!(c.no.right, c.width - scale(PAD, dpi));
+        }
+    }
+
+    #[test]
+    fn los_ids_de_apariencia_no_chocan_con_relojes_ni_reglas() {
+        let ids = ids::settings_ids(20);
+        let mut unicos = ids.clone();
+        unicos.sort_unstable();
+        unicos.dedup();
+        assert_eq!(unicos.len(), ids.len());
+        assert!(ids::THEME_EDIT_BASE > ids::clock_id(ids::CLOCKS, 0));
     }
 
     #[test]
