@@ -95,6 +95,14 @@ const CLOCK_ARROW_H: i32 = 22;
 const CLOCK_DIGIT_H: i32 = 40;
 const DELETE_W: i32 = 76;
 /// Ancho del rótulo de color en "Apariencia".
+/// Alto de las marcas (pin) que sobresalen sobre la franja de la línea temporal.
+const TL_PIN_H: i32 = 16;
+/// Alto de la franja de la línea temporal.
+const TL_BAR_H: i32 = 22;
+/// Alto de la fila de etiquetas de hora bajo la franja.
+const TL_LABEL_H: i32 = 16;
+/// Margen lateral de la franja (deja sitio a las etiquetas `00` y `24`).
+const TL_SIDE: i32 = 10;
 const THEME_LABEL_W: i32 = 88;
 /// Lado mayor de la muestra de color.
 const SWATCH_W: i32 = 32;
@@ -266,6 +274,21 @@ pub struct FormRects {
     pub message: Rect,
 }
 
+/// Sección "Línea temporal" (T19): primera de la ventana de ajustes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimelineRects {
+    /// Título "Línea temporal".
+    pub title: Rect,
+    /// Zona sensible al ratón: cabezas de las marcas, franja y etiquetas.
+    pub canvas: Rect,
+    /// Franja de 00:00 a 24:00 (las marcas sobresalen por arriba).
+    pub track: Rect,
+    /// Alto de las marcas sobre la franja.
+    pub pin_h: i32,
+    /// Fila de etiquetas de hora, bajo la franja.
+    pub labels: Rect,
+}
+
 /// Casilla de una regla, su detalle y su botón "Eliminar" (ventana de ajustes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SettingsRuleRects {
@@ -284,6 +307,8 @@ pub struct SettingsLayout {
     pub width: i32,
     /// Alto del área cliente.
     pub height: i32,
+    /// Línea temporal de 00:00 a 24:00 (T19), arriba de todo.
+    pub timeline: TimelineRects,
     /// Título "Automatizaciones".
     pub title: Rect,
     /// Aviso "No hay automatizaciones" (solo sin reglas).
@@ -384,7 +409,8 @@ pub fn settings_layout(dpi: u32, rules: usize, rules_hidden: usize) -> SettingsL
     let s = |v: i32| scale(v, dpi);
     let inner_w = s(WIDTH - 2 * PAD);
     let line = |y: i32, h: i32| Rect::from_size(s(PAD), y, inner_w, h);
-    let mut y = s(PAD);
+    let (timeline, y) = timeline_rects(dpi, s(PAD));
+    let mut y = y + s(SECTION_GAP);
     let title = line(y, s(LABEL_H));
     y += s(LABEL_H) + s(CHECK_GAP);
     let mut empty = None;
@@ -424,6 +450,7 @@ pub fn settings_layout(dpi: u32, rules: usize, rules_hidden: usize) -> SettingsL
     SettingsLayout {
         width: s(WIDTH),
         height: bottom + s(PAD),
+        timeline,
         title,
         empty,
         rules: list,
@@ -431,6 +458,40 @@ pub fn settings_layout(dpi: u32, rules: usize, rules_hidden: usize) -> SettingsL
         appearance,
         form,
     }
+}
+
+/// Coloca la línea temporal a partir de `top`; devuelve los rectángulos y el
+/// borde inferior.
+fn timeline_rects(dpi: u32, top: i32) -> (TimelineRects, i32) {
+    let s = |v: i32| scale(v, dpi);
+    let inner_w = s(WIDTH - 2 * PAD);
+    let mut y = top;
+    let title = Rect::from_size(s(PAD), y, inner_w, s(LABEL_H));
+    y += s(LABEL_H) + s(CHECK_GAP);
+    let canvas_top = y;
+    let track = Rect::from_size(
+        s(PAD) + s(TL_SIDE),
+        y + s(TL_PIN_H),
+        inner_w - 2 * s(TL_SIDE),
+        s(TL_BAR_H),
+    );
+    let labels = Rect::from_size(s(PAD), track.bottom, inner_w, s(TL_LABEL_H));
+    let canvas = Rect {
+        left: s(PAD),
+        top: canvas_top,
+        right: s(PAD) + inner_w,
+        bottom: labels.bottom,
+    };
+    (
+        TimelineRects {
+            title,
+            canvas,
+            track,
+            pin_h: s(TL_PIN_H),
+            labels,
+        },
+        canvas.bottom,
+    )
 }
 
 /// Coloca la sección "Apariencia" a partir de `top`; devuelve los

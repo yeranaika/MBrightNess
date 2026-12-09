@@ -30,6 +30,7 @@ pub mod layout;
 pub mod model;
 pub mod theme;
 pub mod throttle;
+pub mod timeline;
 pub mod window_state;
 
 #[cfg(windows)]
