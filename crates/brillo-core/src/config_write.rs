@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::NaiveTime;
 
-use crate::config::{parse, Config, ConfigError};
+use crate::config::{formatear_color, parse, Config, ConfigError, Tema};
 
 /// Datos crudos del formulario "Nueva regla" (los textos tal como se escriben).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -295,6 +295,107 @@ pub fn borrar_regla(path: &Path, nombre: &str) -> Result<Config, String> {
     let original = std::fs::read_to_string(path)
         .map_err(|e| format!("no se pudo leer {}: {e}", path.display()))?;
     let nuevo = eliminar_regla(&original, nombre)?;
+    escribir_con_respaldo(path, &original, &nuevo)
+}
+
+/// Bloque `[tema]` con solo los colores definidos (vacío si no hay ninguno).
+fn bloque_tema(tema: &Tema, eol: &str) -> String {
+    if tema.es_vacio() {
+        return String::new();
+    }
+    let mut b = String::from("[tema]");
+    b.push_str(eol);
+    for (clave, valor) in Tema::CLAVES.iter().zip(tema.valores()) {
+        if let Some(c) = valor {
+            let _ = write!(b, "{clave} = \"{}\"{eol}", formatear_color(c));
+        }
+    }
+    b
+}
+
+/// Reescribe **solo** el bloque `[tema]` de `toml_actual` (T20) y devuelve el
+/// texto nuevo; el resto no se reformatea.
+///
+/// * Con colores: reemplaza el bloque existente en su sitio o lo agrega al
+///   final.
+/// * Sin colores (`Tema::default()`): quita el bloque, así la app vuelve a los
+///   colores de siempre.
+///
+/// Si el resultado no parsea o no reproduce `tema`, devuelve error y
+/// `toml_actual` no se modifica.
+pub fn reemplazar_tema(toml_actual: &str, tema: &Tema) -> Result<String, String> {
+    parse(toml_actual)
+        .map_err(|e| format!("config.toml actual no es válida: {}", describir(&e)))?;
+    let eol = if toml_actual.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let lineas: Vec<&str> = toml_actual.split_inclusive('\n').collect();
+    let es_encabezado = |l: &str| l.trim_start().starts_with('[');
+    let es_tema = |l: &str| {
+        let t = l.trim();
+        t == "[tema]"
+            || (t.starts_with("[tema]") && t["[tema]".len()..].trim_start().starts_with('#'))
+    };
+    let bloque = bloque_tema(tema, eol);
+    let nuevo = match lineas.iter().position(|l| es_tema(l)) {
+        Some(i) => {
+            let mut fin = i + 1;
+            while fin < lineas.len() && !es_encabezado(lineas[fin]) {
+                fin += 1;
+            }
+            // Los comentarios/blancos finales pertenecen a lo que sigue.
+            let mut ultimo = fin;
+            while ultimo > i + 1 {
+                let t = lineas[ultimo - 1].trim();
+                if t.is_empty() || t.starts_with('#') {
+                    ultimo -= 1;
+                } else {
+                    break;
+                }
+            }
+            // Al quitar el bloque se va también la línea en blanco que lo separaba.
+            let desde = if bloque.is_empty() && i > 0 && lineas[i - 1].trim().is_empty() {
+                i - 1
+            } else {
+                i
+            };
+            let mut n = String::with_capacity(toml_actual.len() + bloque.len());
+            lineas[..desde].iter().for_each(|l| n.push_str(l));
+            n.push_str(&bloque);
+            lineas[ultimo..].iter().for_each(|l| n.push_str(l));
+            n
+        }
+        None if bloque.is_empty() => toml_actual.to_owned(),
+        None => {
+            let mut n = String::from(toml_actual);
+            if !n.is_empty() {
+                if !n.ends_with('\n') {
+                    n.push_str(eol);
+                }
+                n.push_str(eol);
+            }
+            n.push_str(&bloque);
+            n
+        }
+    };
+    match parse(&nuevo) {
+        Ok(c) if c.tema == *tema => Ok(nuevo),
+        Ok(_) => Err("no se pudo ubicar el bloque [tema] en config.toml".to_owned()),
+        Err(e) => Err(describir(&e)),
+    }
+}
+
+/// Guarda `tema` en el archivo `path` (misma mecánica que
+/// [`guardar_intervalo`]: respaldo `.bak`, validación y reversión).
+pub fn guardar_tema(path: &Path, tema: &Tema) -> Result<Config, String> {
+    let original = std::fs::read_to_string(path)
+        .map_err(|e| format!("no se pudo leer {}: {e}", path.display()))?;
+    let nuevo = reemplazar_tema(&original, tema)?;
+    if nuevo == original {
+        return parse(&original).map_err(|e| describir(&e));
+    }
     escribir_con_respaldo(path, &original, &nuevo)
 }
 
@@ -577,5 +678,75 @@ mod tests {
         std::fs::write(&path, roto).unwrap();
         assert!(borrar_regla(&path, "a").is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), roto);
+    }
+
+    fn tema_oscuro() -> Tema {
+        Tema {
+            fondo: Some([0x0F, 0x11, 0x15]),
+            texto: Some([0xE5, 0xE7, 0xEB]),
+            ..Tema::default()
+        }
+    }
+
+    #[test]
+    fn tema_se_agrega_al_final_sin_tocar_lo_anterior() {
+        let n = reemplazar_tema(BASE, &tema_oscuro()).unwrap();
+        assert!(n.starts_with(BASE), "{n}");
+        assert!(n.ends_with("[tema]\nfondo = \"#0F1115\"\ntexto = \"#E5E7EB\"\n"));
+        assert_eq!(parse(&n).unwrap().tema, tema_oscuro());
+    }
+
+    #[test]
+    fn tema_se_reemplaza_en_su_sitio() {
+        let base = format!("[tema]\nfondo = \"#111111\"\nborde = \"#222222\"\n\n# regla\n{BASE}");
+        let n = reemplazar_tema(&base, &tema_oscuro()).unwrap();
+        assert_eq!(
+            n,
+            format!("[tema]\nfondo = \"#0F1115\"\ntexto = \"#E5E7EB\"\n\n# regla\n{BASE}")
+        );
+        assert_eq!(parse(&n).unwrap().tema, tema_oscuro());
+    }
+
+    #[test]
+    fn tema_vacio_quita_el_bloque() {
+        let base = format!("{BASE}\n[tema] # mío\nfondo = \"#111111\"\n");
+        let n = reemplazar_tema(&base, &Tema::default()).unwrap();
+        assert!(!n.contains("[tema]") && !n.contains("fondo"), "{n}");
+        assert!(n.starts_with(BASE));
+        assert!(parse(&n).unwrap().tema.es_vacio());
+        // Sin bloque y sin colores: no cambia nada.
+        assert_eq!(reemplazar_tema(BASE, &Tema::default()).unwrap(), BASE);
+    }
+
+    #[test]
+    fn tema_respeta_crlf() {
+        let base = BASE.replace('\n', "\r\n");
+        let n = reemplazar_tema(&base, &tema_oscuro()).unwrap();
+        assert!(n.contains("[tema]\r\nfondo"), "{n:?}");
+        assert!(!n.replace("\r\n", "").contains('\n'));
+    }
+
+    #[test]
+    fn tema_rechaza_config_invalida_sin_tocarla() {
+        assert!(reemplazar_tema("[api]\npuerto = 1\n", &tema_oscuro()).is_err());
+    }
+
+    #[test]
+    fn guardar_tema_con_respaldo_y_recarga() {
+        let dir = std::env::temp_dir().join(format!("brillo-tema-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, BASE).unwrap();
+        let cfg = guardar_tema(&path, &tema_oscuro()).unwrap();
+        assert_eq!(cfg.tema, tema_oscuro());
+        assert_eq!(std::fs::read_to_string(ruta_respaldo(&path)).unwrap(), BASE);
+        let releida = parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(releida.tema, tema_oscuro());
+        assert_eq!(releida.reglas.len(), 1);
+        // Volver al tema por defecto quita el bloque.
+        let cfg = guardar_tema(&path, &Tema::default()).unwrap();
+        assert!(cfg.tema.es_vacio());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), BASE);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

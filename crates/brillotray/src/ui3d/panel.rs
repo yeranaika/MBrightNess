@@ -20,7 +20,7 @@ use std::cell::RefCell;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use brillo_core::config::Config;
+use brillo_core::config::{Config, Tema};
 use brillo_core::config_write::{borrar_regla, guardar_intervalo, FormularioRegla};
 use brillo_core::engine::Event;
 use brillo_core::glue::disabled_path;
@@ -36,13 +36,14 @@ use windows::Win32::Graphics::Gdi::{
     PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows::Win32::UI::Controls::{
     SetWindowTheme, TBS_HORZ, TBS_NOTICKS, TB_ENDTRACK, TRACKBAR_CLASS,
 };
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForMonitor, SystemParametersInfoForDpi, MDT_EFFECTIVE_DPI,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetCapture, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetCapture, GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetParent, GetWindowRect,
     GetWindowTextW, IsChild, IsDialogMessageW, IsWindowVisible, KillTimer, LoadCursorW,
@@ -51,21 +52,24 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BS_PUSHBUTTON, HMENU, IDC_ARROW, IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MSG,
     NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
     SW_SHOW, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_HSCROLL, WM_PAINT,
-    WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
+    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_ERASEBKGND, WM_HSCROLL,
+    WM_PAINT, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
 };
 
+use super::appearance::{self, Look, SaveOutcome, ROWS};
 use super::auto_state::{
     build_view, profile_buttons, AutoConfig, EngineStatus, MAX_PROFILES_SHOWN, MAX_RULES_SHOWN,
 };
 use super::clock::ClockTime;
+use super::confirm;
 use super::layout::{
     detect_edge, ids, panel_layout_full, place_panel, settings_layout, AutoSpec, ClockRects,
     FieldRects, Rect as LRect, BASE_DPI,
 };
 use super::model::PanelModel;
-use super::theme::{system_theme, Palette, Theme};
+use super::skin::{self, is_dark, ButtonColors};
+use super::theme::{system_theme, Rgb, Theme};
 use super::throttle::RowThrottles;
 use super::tray::{self, with_state, WM_UI_CLOSE_PANEL, WM_UI_REBUILD_SETTINGS};
 use super::window_state::{repaint_interval, WinCmd, WinEvent};
@@ -85,6 +89,8 @@ const FORM_DEFAULT_DAYS: &str = "todos";
 const LIMIT_NOMBRE: usize = 60;
 const LIMIT_PCT: usize = 4;
 const LIMIT_DIAS: usize = 40;
+/// Largo máximo de un campo de color (`#RRGGBB` con algo de holgura).
+const LIMIT_COLOR: usize = 9;
 /// Horas iniciales de los relojes (desde, hasta).
 const CLOCK_DEFAULTS: [(u16, u16); ids::CLOCKS] = [(8, 0), (20, 0)];
 /// Título de la ventana de ajustes.
@@ -118,6 +124,20 @@ pub(super) struct PanelState {
     pub(super) auto: Option<AutoPanel>,
     /// Formulario "Nueva regla" (T15, solo en la ventana de ajustes).
     form: Option<FormCtl>,
+    /// Sección "Apariencia" (T20, solo en la ventana de ajustes).
+    appearance: Option<AppearanceCtl>,
+    /// `[tema]` con el que se construyó la ventana.
+    tema: Tema,
+}
+
+/// Controles de la sección "Apariencia": una fila por color de `[tema]`.
+#[derive(Clone, Copy)]
+struct AppearanceCtl {
+    edits: [HWND; ROWS],
+    swatches: [HWND; ROWS],
+    errors: [HWND; ROWS],
+    /// Modo de color de Windows al construir (decide qué es "por defecto").
+    theme: Theme,
 }
 
 /// Controles del formulario "Nueva regla".
@@ -240,6 +260,16 @@ struct PaintInfo {
     host: isize,
     /// Líneas sobre las secciones "Automatización" y "Nueva regla".
     separators: Vec<RECT>,
+    /// Colores de los botones dibujados a mano (T20).
+    buttons: ButtonColors,
+    /// Acento y los títulos que lo usan (solo si `[tema]` define `acento`).
+    accent: u32,
+    accent_hwnds: Vec<isize>,
+    /// Color y etiquetas de los mensajes de error de "Apariencia".
+    error: u32,
+    error_hwnds: Vec<isize>,
+    /// Muestras de color de "Apariencia": (control, color actual).
+    swatches: Vec<(isize, Rgb)>,
 }
 
 thread_local! {
@@ -274,6 +304,8 @@ const EM_SETSEL: u32 = 0x00B1;
 const STN_DBLCLK: u32 = 1;
 /// Un cuadro de texto perdió el foco.
 const EN_KILLFOCUS: u32 = 0x0200;
+/// El texto de un cuadro cambió.
+const EN_CHANGE: u32 = 0x0300;
 const TBM_GETPOS: u32 = WM_USER;
 const TBM_SETPOS: u32 = WM_USER + 5;
 const TBM_SETRANGE: u32 = WM_USER + 6;
@@ -282,12 +314,12 @@ const TBM_SETRANGE: u32 = WM_USER + 6;
 ///
 /// # Safety
 /// `h` debe ser una ventana viva de este hilo y los parámetros válidos para `msg`.
-unsafe fn send_msg(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+pub(super) unsafe fn send_msg(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     // SAFETY: delegado al llamador.
     unsafe { windows::Win32::UI::WindowsAndMessaging::SendMessageW(h, msg, Some(w), Some(l)) }
 }
 
-fn wide(text: &str) -> Vec<u16> {
+pub(super) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
@@ -343,7 +375,7 @@ fn monitor_geometry(anchor: (i32, i32)) -> (u32, LRect, LRect) {
 
 /// Fuente del sistema (la de los cuadros de diálogo) al DPI dado; con
 /// `big` es el doble de alta y en negrita (dígitos del reloj).
-fn system_font(dpi: u32, big: bool) -> Option<HFONT> {
+pub(super) fn system_font(dpi: u32, big: bool) -> Option<HFONT> {
     let mut ncm = NONCLIENTMETRICSW {
         cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
         ..Default::default()
@@ -419,7 +451,7 @@ fn register_class(kind: Kind) {
 /// además fija la posición junto al icono.
 fn build_window(kind: Kind, anchor: (i32, i32)) -> Option<PanelState> {
     let monitors = tray::monitors_snapshot();
-    let (host, link_all) = with_state(|s| (s.hwnd, s.link_all))?;
+    let (host, link_all, tema) = with_state(|s| (s.hwnd, s.link_all, s.handle.tema()))?;
     // La ventana de ajustes no lleva monitores: modelo vacío.
     let model = if kind == Kind::Popup {
         PanelModel::from_monitors(&monitors, link_all)
@@ -427,7 +459,8 @@ fn build_window(kind: Kind, anchor: (i32, i32)) -> Option<PanelState> {
         PanelModel::from_monitors(&[], link_all)
     };
     let theme = system_theme();
-    let palette = Palette::for_theme(theme);
+    let look = Look::new(theme, &tema);
+    let palette = look.palette;
     let (dpi, monitor, work) = monitor_geometry(anchor);
     let (auto_cfg, profile_names) =
         with_state(|s| (s.handle.auto_config(), s.handle.profile_names())).unwrap_or_default();
@@ -532,7 +565,8 @@ fn build_window(kind: Kind, anchor: (i32, i32)) -> Option<PanelState> {
                 .unwrap_or_else(|| GetStockObject(DEFAULT_GUI_FONT).0 as usize),
         );
         let big_wparam = WPARAM(big_font.map_or(font_wparam.0, |f| f.0 as usize));
-        let dark = theme == Theme::Dark;
+        // Los controles nativos usan su estilo oscuro según el fondo final.
+        let dark = is_dark(palette.background);
         let child =
             |class: PCWSTR, text: &str, style: WINDOW_STYLE, r: &LRect, id: usize| -> HWND {
                 let t = wide(text);
@@ -569,7 +603,12 @@ fn build_window(kind: Kind, anchor: (i32, i32)) -> Option<PanelState> {
                 0,
             )
         };
-        let push = WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP;
+        // Con colores de botón propios los botones se dibujan a mano (skin).
+        let push = WINDOW_STYLE(if look.custom_buttons {
+            skin::BS_OWNERDRAW
+        } else {
+            BS_PUSHBUTTON as u32
+        }) | WS_TABSTOP;
         let check_style = WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP;
 
         let mut sliders = Vec::new();
@@ -577,6 +616,11 @@ fn build_window(kind: Kind, anchor: (i32, i32)) -> Option<PanelState> {
         let mut disabled_hwnds = Vec::new();
         let mut separators = Vec::new();
         let mut themed = Vec::new();
+        let mut checks = Vec::new();
+        let mut accent_hwnds = Vec::new();
+        let mut error_hwnds = Vec::new();
+        let mut swatches = Vec::new();
+        let mut appearance_ctl = None;
         let mut check = HWND::default();
         let mut auto_panel = None;
         let mut form_ctl = None;
@@ -631,11 +675,15 @@ fn build_window(kind: Kind, anchor: (i32, i32)) -> Option<PanelState> {
             );
             set_check(check, model.link_all);
             themed.push(check);
+            checks.push(check);
 
             // Sección "Automatización" (T13).
             if let Some(a) = &layout.auto {
                 separators.push(to_rect(&a.separator));
-                label("Automatización", &a.title);
+                let title = label("Automatización", &a.title);
+                if tema.acento.is_some() {
+                    accent_hwnds.push(title.0 as isize);
+                }
                 let (status, pending) = initial_status();
                 let view = build_view(&auto_cfg, status, Local::now());
                 let status_h = label(&view.status, &a.status);
@@ -674,6 +722,7 @@ fn build_window(kind: Kind, anchor: (i32, i32)) -> Option<PanelState> {
                         disabled_hwnds.push(detail.0 as isize);
                     }
                     themed.push(check);
+                    checks.push(check);
                     rules.push(RuleCtl {
                         name: row.name.clone(),
                         check,
@@ -716,7 +765,10 @@ fn build_window(kind: Kind, anchor: (i32, i32)) -> Option<PanelState> {
 
         // ── Ventana de ajustes (T17): lista de reglas + "Eliminar" + formulario.
         if let Some(sl) = &settings_lay {
-            label("Automatizaciones", &sl.title);
+            let title = label("Automatizaciones", &sl.title);
+            if tema.acento.is_some() {
+                accent_hwnds.push(title.0 as isize);
+            }
             if let Some(r) = &sl.empty {
                 let h = label("No hay automatizaciones", r);
                 disabled_hwnds.push(h.0 as isize);
@@ -743,6 +795,7 @@ fn build_window(kind: Kind, anchor: (i32, i32)) -> Option<PanelState> {
                     disabled_hwnds.push(detail.0 as isize);
                 }
                 themed.extend([check, delete]);
+                checks.push(check);
                 rules.push(RuleCtl {
                     name: row.name.clone(),
                     check,
@@ -759,11 +812,69 @@ fn build_window(kind: Kind, anchor: (i32, i32)) -> Option<PanelState> {
                 disabled_hwnds.push(h.0 as isize);
             }
 
+            // Sección "Apariencia" (T20): entre la lista y el formulario.
+            let ap = &sl.appearance;
+            separators.push(to_rect(&ap.separator));
+            let ap_title = label("Apariencia", &ap.title);
+            if tema.acento.is_some() {
+                accent_hwnds.push(ap_title.0 as isize);
+            }
+            let shown = appearance::current_hex(theme, &tema);
+            let current = palette.colors();
+            let mut ctl = AppearanceCtl {
+                edits: [HWND::default(); ROWS],
+                swatches: [HWND::default(); ROWS],
+                errors: [HWND::default(); ROWS],
+                theme,
+            };
+            for (i, r) in ap.rows.iter().enumerate() {
+                label(appearance::LABELS[i], &r.label);
+                let sw = child(
+                    w!("STATIC"),
+                    "",
+                    WINDOW_STYLE(skin::SS_OWNERDRAW),
+                    &r.swatch,
+                    0,
+                );
+                swatches.push((sw.0 as isize, current[i]));
+                let edit = child(
+                    w!("EDIT"),
+                    &shown[i],
+                    WINDOW_STYLE(ES_AUTOHSCROLL) | WS_BORDER | WS_TABSTOP,
+                    &r.edit,
+                    ids::THEME_EDIT_BASE + i,
+                );
+                send_msg(edit, EM_SETLIMITTEXT, WPARAM(LIMIT_COLOR), LPARAM(0));
+                let err = label("", &r.error);
+                error_hwnds.push(err.0 as isize);
+                ctl.edits[i] = edit;
+                ctl.swatches[i] = sw;
+                ctl.errors[i] = err;
+            }
+            themed.push(child(
+                w!("BUTTON"),
+                "Tema por defecto",
+                push,
+                &ap.reset,
+                ids::THEME_RESET,
+            ));
+            themed.push(child(
+                w!("BUTTON"),
+                "Guardar",
+                push,
+                &ap.save,
+                ids::THEME_SAVE,
+            ));
+            appearance_ctl = Some(ctl);
+
             // Formulario "Nueva regla": se crea al final para que el orden de
             // tabulación quede después de la lista.
             let f = &sl.form;
             separators.push(to_rect(&f.separator));
-            label("Nueva regla", &f.title);
+            let form_title = label("Nueva regla", &f.title);
+            if tema.acento.is_some() {
+                accent_hwnds.push(form_title.0 as isize);
+            }
             let field = |text: &str, fr: &FieldRects, limit: usize, initial: &str, id: usize| {
                 label(text, &fr.label);
                 let e = child(
@@ -881,6 +992,12 @@ fn build_window(kind: Kind, anchor: (i32, i32)) -> Option<PanelState> {
                 let _ = SetWindowTheme(h, w!("DarkMode_Explorer"), PCWSTR::null());
             }
         }
+        if look.custom_text {
+            // Las casillas con estilo visual ignoran el color del texto.
+            for h in checks {
+                let _ = SetWindowTheme(h, w!(""), w!(""));
+            }
+        }
 
         let brush = CreateSolidBrush(COLORREF(palette.background.colorref()));
         PAINT.with(|p| {
@@ -898,6 +1015,18 @@ fn build_window(kind: Kind, anchor: (i32, i32)) -> Option<PanelState> {
                         disabled_hwnds,
                         host: host.0 as isize,
                         separators,
+                        buttons: ButtonColors {
+                            bg: palette.button_bg,
+                            text: palette.button_text,
+                            disabled: palette.text_disabled,
+                            border: palette.border,
+                            accent: palette.accent,
+                        },
+                        accent: palette.accent.colorref(),
+                        accent_hwnds,
+                        error: skin::error_color(dark).colorref(),
+                        error_hwnds,
+                        swatches,
                     },
                 ));
             }
@@ -914,6 +1043,8 @@ fn build_window(kind: Kind, anchor: (i32, i32)) -> Option<PanelState> {
             big_font,
             auto: auto_panel,
             form: form_ctl,
+            appearance: appearance_ctl,
+            tema,
         })
     }
 }
@@ -1008,9 +1139,10 @@ pub(super) fn close() {
 fn settings_is_stale() -> bool {
     with_state(|s| {
         let fresh = s.handle.auto_config().layout_key();
-        s.settings
-            .as_ref()
-            .is_none_or(|p| p.auto.as_ref().is_some_and(|a| a.cfg.layout_key() != fresh))
+        s.settings.as_ref().is_none_or(|p| {
+            p.tema != s.handle.tema()
+                || p.auto.as_ref().is_some_and(|a| a.cfg.layout_key() != fresh)
+        })
     })
     .unwrap_or(false)
 }
@@ -1460,7 +1592,7 @@ fn on_rule(index: usize, check: HWND) {
 }
 
 /// Texto de un cuadro de edición.
-fn read_text(h: HWND) -> String {
+pub(super) fn read_text(h: HWND) -> String {
     let mut buf = [0u16; 256];
     // SAFETY: `h` es un control vivo y `buf` es un búfer local.
     let n = unsafe { GetWindowTextW(h, &mut buf) };
@@ -1551,22 +1683,28 @@ fn on_delete_rule(index: usize) {
     })
     .flatten();
     let Some((win, name)) = found else { return };
-    let text = wide(&format!(
-        "¿Eliminar la regla '{name}'?\n\nSe guarda un respaldo en config.toml.bak."
-    ));
-    let caption = wide("BrilloTray — Eliminar regla");
-    // SAFETY: los búferes están terminados en NUL y viven durante la llamada;
-    // `win` es la ventana de ajustes y el estado no está prestado (el bucle
-    // modal puede despachar mensajes de esta misma ventana).
-    let answer = unsafe {
-        MessageBoxW(
-            Some(win),
-            PCWSTR(text.as_ptr()),
-            PCWSTR(caption.as_ptr()),
-            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-        )
-    };
-    if answer != IDYES {
+    let question =
+        format!("¿Eliminar la regla '{name}'?\n\nSe guarda un respaldo en config.toml.bak.");
+    let caption = "BrilloTray — Eliminar regla";
+    // Cuadro propio con el tema (T20); `MessageBoxW` solo si no se pudo crear.
+    // El estado no está prestado: el bucle modal despacha mensajes.
+    let tema = with_state(|s| s.handle.tema()).unwrap_or_default();
+    let look = Look::new(system_theme(), &tema);
+    let accepted = confirm::ask(win, caption, &question, &look).unwrap_or_else(|| {
+        let text = wide(&question);
+        let caption = wide(caption);
+        // SAFETY: los búferes están terminados en NUL y viven durante la llamada.
+        let answer = unsafe {
+            MessageBoxW(
+                Some(win),
+                PCWSTR(text.as_ptr()),
+                PCWSTR(caption.as_ptr()),
+                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+            )
+        };
+        answer == IDYES
+    });
+    if !accepted {
         return;
     }
     let Some(path) = default_config_path() else {
@@ -1576,6 +1714,128 @@ fn on_delete_rule(index: usize) {
     match borrar_regla(&path, &name) {
         Ok(cfg) => config_written(&path, &cfg, format!("Regla '{name}' eliminada.")),
         Err(e) => set_form_message(&format!("No se pudo eliminar '{name}': {e}")),
+    }
+}
+
+/// Controles de "Apariencia" de la ventana de ajustes (si existe).
+fn appearance_ctl() -> Option<AppearanceCtl> {
+    with_state(|s| s.settings.as_ref()?.appearance).flatten()
+}
+
+/// Cambia el texto de `h` solo si es distinto (evita repintar de más).
+fn set_text_if_changed(h: HWND, text: &str) {
+    if read_text(h) != text {
+        set_text(h, text);
+    }
+}
+
+/// Cambia el color de la muestra `h` y la repinta solo si cambió.
+fn set_swatch(h: HWND, color: Rgb) {
+    // SAFETY: `h` es un control vivo de la ventana de ajustes.
+    let Some(parent) = (unsafe { GetParent(h).ok() }) else {
+        return;
+    };
+    let changed = PAINT.with(|c| {
+        let Ok(mut c) = c.try_borrow_mut() else {
+            return false;
+        };
+        let Some((_, info)) = c.iter_mut().find(|(w, _)| *w == parent.0 as isize) else {
+            return false;
+        };
+        match info.swatches.iter_mut().find(|(w, _)| *w == h.0 as isize) {
+            Some((_, old)) if *old != color => {
+                *old = color;
+                true
+            }
+            _ => false,
+        }
+    });
+    if changed {
+        // SAFETY: igual que arriba.
+        unsafe {
+            let _ = InvalidateRect(Some(h), None, false);
+        }
+    }
+}
+
+/// Muestra `hex` en la fila `row` (campo y muestra), sin tocar el error.
+fn show_color(ap: &AppearanceCtl, row: usize, hex: &str) {
+    set_text_if_changed(ap.edits[row], hex);
+    if let Ok(c) = appearance::parse_field(hex) {
+        set_swatch(ap.swatches[row], Rgb(c[0], c[1], c[2]));
+    }
+}
+
+/// Notificación del campo de color `row`: al escribir, la muestra sigue el
+/// valor si es válido; al salir del campo se muestra el motivo si no lo es.
+fn on_theme_edit(row: usize, code: u32) {
+    let Some(ap) = appearance_ctl() else { return };
+    let typed = read_text(ap.edits[row]);
+    match (code, appearance::parse_field(&typed)) {
+        (EN_CHANGE, Ok(c)) => {
+            set_swatch(ap.swatches[row], Rgb(c[0], c[1], c[2]));
+            set_text_if_changed(ap.errors[row], "");
+        }
+        (EN_KILLFOCUS, Err(e)) => set_text_if_changed(ap.errors[row], &e),
+        _ => {}
+    }
+}
+
+/// ¿El foco está en un campo de color? (Enter guarda el tema.)
+fn theme_edit_has_focus() -> bool {
+    let Some(ap) = appearance_ctl() else {
+        return false;
+    };
+    // SAFETY: GetFocus no tiene precondiciones.
+    let focus = unsafe { GetFocus() };
+    ap.edits.contains(&focus)
+}
+
+/// "Guardar" (o Enter en un campo) y "Tema por defecto": reescribe solo
+/// `[tema]` con respaldo `.bak`. Si cambia, la ventana se rehace ya con los
+/// colores nuevos; si no cambia, no se escribe ni se repinta.
+fn on_theme_apply(reset: bool) {
+    let Some(ap) = appearance_ctl() else { return };
+    let Some(path) = default_config_path() else {
+        set_form_message("No se encontró la carpeta de configuración.");
+        return;
+    };
+    let Some(actual) = with_state(|s| s.handle.tema()) else {
+        return;
+    };
+    let outcome = if reset {
+        appearance::restore_default(&path, &actual)
+    } else {
+        let inputs = ap.edits.map(read_text);
+        appearance::save(&path, &inputs, ap.theme, &actual)
+    };
+    match outcome {
+        SaveOutcome::Invalid(errors) => {
+            for (h, e) in ap.errors.iter().zip(&errors) {
+                set_text_if_changed(*h, e.as_deref().unwrap_or(""));
+            }
+        }
+        SaveOutcome::Unchanged => {
+            for h in ap.errors {
+                set_text_if_changed(h, "");
+            }
+            if reset {
+                // Puede haber texto escrito sin guardar: vuelve al defecto.
+                for (i, hex) in appearance::default_hex(ap.theme).iter().enumerate() {
+                    show_color(&ap, i, hex);
+                }
+            }
+            set_form_message("El tema no cambió.");
+        }
+        SaveOutcome::Saved(cfg) => {
+            let msg = if reset {
+                "Tema por defecto restaurado."
+            } else {
+                "Tema guardado."
+            };
+            config_written(&path, &cfg, msg.to_owned());
+        }
+        SaveOutcome::Failed(e) => set_form_message(&format!("No se pudo guardar el tema: {e}")),
     }
 }
 
@@ -1786,6 +2046,10 @@ fn paint_colors(win: HWND, hdc: HDC, hwnd_ctl: isize) -> Option<LRESULT> {
     paint_read(win.0 as isize, |info| {
         let color = if info.disabled_hwnds.contains(&hwnd_ctl) {
             info.disabled
+        } else if info.error_hwnds.contains(&hwnd_ctl) {
+            info.error
+        } else if info.accent_hwnds.contains(&hwnd_ctl) {
+            info.accent
         } else {
             info.text
         };
@@ -1865,6 +2129,30 @@ fn window_proc(kind: Kind, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
             }
         }
+        WM_DRAWITEM => {
+            // SAFETY: durante este mensaje `lparam` apunta a un DRAWITEMSTRUCT válido.
+            let dis = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
+            let drawn = paint_read(hwnd.0 as isize, |i| match dis.CtlType.0 {
+                skin::ODT_BUTTON => {
+                    skin::draw_button(dis, &i.buttons);
+                    true
+                }
+                skin::ODT_STATIC => {
+                    let id = dis.hwndItem.0 as isize;
+                    if let Some((_, c)) = i.swatches.iter().find(|(w, _)| *w == id) {
+                        skin::draw_swatch(dis, *c, i.buttons.border);
+                    }
+                    true
+                }
+                _ => false,
+            });
+            if drawn == Some(true) {
+                LRESULT(1)
+            } else {
+                // SAFETY: reenvío estándar.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
         WM_HSCROLL => {
             let slider = HWND(lparam.0 as *mut _);
             // SAFETY: `slider` es el trackbar que notificó.
@@ -1876,7 +2164,9 @@ fn window_proc(kind: Kind, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
-            if let Some((which, part)) = ids::clock_part(id) {
+            if (ids::THEME_EDIT_BASE..ids::THEME_EDIT_BASE + ids::THEME_ROWS).contains(&id) {
+                on_theme_edit(id - ids::THEME_EDIT_BASE, code);
+            } else if let Some((which, part)) = ids::clock_part(id) {
                 on_clock_notify(which, part, code);
             } else if code == BN_CLICKED {
                 match id {
@@ -1885,10 +2175,14 @@ fn window_proc(kind: Kind, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     ids::APPLY => on_apply(),
                     ids::SETTINGS => on_settings_button(),
                     ids::FORM_CREATE => on_create_rule(),
+                    ids::THEME_RESET => on_theme_apply(true),
+                    ids::THEME_SAVE => on_theme_apply(false),
                     // Enter: confirma la hora que se está escribiendo o, si no
                     // hay ninguna, crea la regla. Esc: descarta lo escrito.
                     ID_OK => {
-                        if !finish_any_edit(true) {
+                        if theme_edit_has_focus() {
+                            on_theme_apply(false);
+                        } else if !finish_any_edit(true) {
                             on_create_rule();
                         }
                     }
